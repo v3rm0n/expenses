@@ -284,16 +284,16 @@ export function TransactionsView({ context: ctx }: { context: AppContext }) {
               >
                 <option value="">All types</option>
                 {[
-                  "expense",
-                  "income",
-                  "refund",
-                  "transfer",
-                  "cash_movement",
-                  "investment",
-                  "pension",
-                ].map((k) => (
-                  <option key={k} value={k}>
-                    {k.replace("_", " ")}
+                  ["expense", "Expense"],
+                  ["income", "Income"],
+                  ["refund", "Refund"],
+                  ["transfer", "Transfer"],
+                  ["cash_movement", "Cash movement"],
+                  ["investment", "Investment"],
+                  ["pension", "Pension"],
+                ].map(([value, label]) => (
+                  <option key={value} value={value}>
+                    {label}
                   </option>
                 ))}
               </select>

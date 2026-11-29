@@ -4,23 +4,25 @@ import { ISODateInput } from "./iso-date-input";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import {
+  ArrowLeftRight,
   ArrowUpRight,
-  BarChart3,
-  WalletCards,
-  ReceiptText,
-  ListFilter,
-  Landmark,
-  Settings2,
-  LogOut,
-  SlidersHorizontal,
+  BookOpen,
+  CheckCheck,
   ChevronLeft,
   ChevronRight,
-  Menu,
-  X,
-  Upload,
-  CheckCheck,
   CircleHelp,
-  BookOpen,
+  Landmark,
+  LayoutDashboard,
+  ListChecks,
+  LogOut,
+  Menu,
+  ReceiptText,
+  Settings2,
+  SlidersHorizontal,
+  Target,
+  TrendingUp,
+  WalletCards,
+  X,
 } from "lucide-react";
 import {
   api,
@@ -53,16 +55,21 @@ const currentMonth = () =>
     month: "2-digit",
   }).format(new Date());
 const navigation = [
-  { path: "/", label: "Overview", icon: BarChart3 },
-  { path: "/transactions", label: "Transactions", icon: WalletCards },
+  { path: "/", label: "Overview", icon: LayoutDashboard },
+  { path: "/transactions", label: "Transactions", icon: ArrowLeftRight },
   { path: "/receipts", label: "Receipts", icon: ReceiptText },
-  { path: "/review", label: "Review", icon: ListFilter },
-  { path: "/goals", label: "Goals", icon: Landmark },
-  { path: "/analysis", label: "Spending analysis", icon: BarChart3 },
-  { path: "/connections", label: "Connections", icon: Landmark },
+  { path: "/review", label: "Review", icon: ListChecks },
+  { path: "/goals", label: "Goals", icon: Target },
+  { path: "/analysis", label: "Spending analysis", icon: TrendingUp },
+  {
+    path: "/connections",
+    label: "Connections",
+    icon: Landmark,
+    group: "Manage",
+  },
   { path: "/rules", label: "Rules", icon: SlidersHorizontal },
   { path: "/settings", label: "Settings", icon: Settings2 },
-  { path: "/advanced", label: "Advanced", icon: BookOpen },
+  { path: "/advanced", label: "Advanced", icon: BookOpen, group: "Ledger" },
 ];
 export default function ExpenseApp() {
   const router = useRouter(),
@@ -275,26 +282,32 @@ export default function ExpenseApp() {
         </button>
         <nav>
           {navigation.map((item) => (
-            <button
-              key={item.path}
-              className={`nav-item ${(item.path === "/" ? active === "overview" : pathname.startsWith(item.path)) ? "active" : ""} ${["/connections", "/advanced"].includes(item.path) ? "nav-separated" : ""}`}
-              aria-current={
-                (
-                  item.path === "/"
-                    ? active === "overview"
-                    : pathname.startsWith(item.path)
-                )
-                  ? "page"
-                  : undefined
-              }
-              onClick={() => navigate(item.path)}
-            >
-              <item.icon size={19} />
-              <span>{item.label}</span>
-              {item.path === "/review" && reviewCount > 0 && (
-                <span className="nav-count">{reviewCount}</span>
+            <div key={item.path}>
+              {item.group && (
+                <div className="nav-group-label" aria-hidden="true">
+                  {item.group}
+                </div>
               )}
-            </button>
+              <button
+                className={`nav-item ${(item.path === "/" ? active === "overview" : pathname.startsWith(item.path)) ? "active" : ""}`}
+                aria-current={
+                  (
+                    item.path === "/"
+                      ? active === "overview"
+                      : pathname.startsWith(item.path)
+                  )
+                    ? "page"
+                    : undefined
+                }
+                onClick={() => navigate(item.path)}
+              >
+                <item.icon size={17} strokeWidth={1.8} />
+                <span>{item.label}</span>
+                {item.path === "/review" && reviewCount > 0 && (
+                  <span className="nav-count">{reviewCount}</span>
+                )}
+              </button>
+            </div>
           ))}
         </nav>
         <div className="sidebar-bottom">
@@ -542,11 +555,9 @@ function Brand() {
   return (
     <div className="brand">
       <span>
-        <WalletCards size={24} strokeWidth={1.7} />
+        <WalletCards size={16} strokeWidth={2} />
       </span>
-      <strong>
-        expenses<span className="brand-period">.</span>
-      </strong>
+      <strong>Expenses</strong>
     </div>
   );
 }

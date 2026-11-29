@@ -38,11 +38,18 @@ test("owner setup, cash ledger, receipt corrections and mobile overview", async 
 }) => {
   const errors: string[] = [];
   page.on("pageerror", (error) => errors.push(error.message));
-  await page.goto("/setup?token=expenses-test-setup-token-only");
-  await page.getByLabel("Your name").fill("Test owner");
-  await page.getByLabel("Password", { exact: true }).fill(password);
-  await page.getByLabel("Confirm password").fill(password);
-  await page.getByRole("button", { name: "Create account" }).click();
+  const authStatus = await (await page.request.get("/api/auth/status")).json();
+  if (authStatus.needsSetup) {
+    await page.goto("/setup?token=expenses-test-setup-token-only");
+    await page.getByLabel("Your name").fill("Test owner");
+    await page.getByLabel("Password", { exact: true }).fill(password);
+    await page.getByLabel("Confirm password").fill(password);
+    await page.getByRole("button", { name: "Create account" }).click();
+  } else {
+    await page.goto("/login");
+    await page.getByLabel("Password", { exact: true }).fill(password);
+    await page.getByRole("button", { name: "Sign in" }).click();
+  }
   await expect(
     page.getByRole("heading", { name: "Overview", exact: true }),
   ).toBeVisible();
@@ -788,7 +795,7 @@ test("receipt-not-required toggle persists, adjusts coverage and preserves class
   await expect(
     page.getByRole("button", { name: new RegExp(merchant) }),
   ).toBeVisible();
-  await page.goto("/?month=2027-02&currency=EUR");
+  await page.goto("/receipts?month=2027-02&currency=EUR");
   await expect(page.getByText("No receipts required")).toBeVisible();
   await page.goto(`/transactions/${id}`);
   await page.getByLabel("Receipt not required", { exact: true }).uncheck();

@@ -2,395 +2,567 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
+  gap: 12px;
   color: var(--muted);
   font-size: 13px;
 }
+
+/* Spending Allowance Hero — crisp architectural card, no pastel wash */
 .allowance-panel {
   display: flex;
   justify-content: space-between;
-  gap: 28px;
+  gap: 24px;
   align-items: center;
-  padding: 30px;
-  border: 1px solid #d4e2c9;
-  border-radius: 12px;
-  background: #e8efdf;
-  color: #385238;
+  padding: 22px 24px;
+  border: 1px solid var(--line);
+  border-left: 4px solid var(--green);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: var(--shadow-xs);
 }
+
 .allowance-panel .eyebrow {
   font-size: 11px;
-  letter-spacing: 1.3px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
   font-weight: 600;
+  color: var(--green);
 }
+
 .allowance-panel h2 {
-  font-size: clamp(25px, 3vw, 38px);
-  font-weight: 500;
-  letter-spacing: -1px;
-  margin: 12px 0;
+  font-size: clamp(22px, 2.8vw, 32px);
+  font-weight: 600;
+  letter-spacing: -0.03em;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.15;
+  margin: 6px 0 8px;
+  color: var(--ink);
 }
+
 .allowance-panel p {
   margin: 0;
   font-size: 13px;
-  line-height: 1.6;
-  max-width: 620px;
+  line-height: 1.5;
+  color: var(--muted);
+  max-width: 580px;
 }
+
 .allowance-panel.is-negative {
-  background: #fbefeb;
-  border-color: #edcfc6;
-  color: #9d453e;
+  border-color: var(--danger-border);
+  border-left-color: var(--danger);
+  background: linear-gradient(90deg, #fffbfa 0%, #ffffff 45%);
 }
+
+.allowance-panel.is-negative .eyebrow,
+.allowance-panel.is-negative h2 {
+  color: var(--danger);
+}
+
 .allowance-pace {
   flex-shrink: 0;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 2px;
   text-align: right;
-  border-left: 1px solid #bacdac;
-  padding-left: 28px;
+  border-left: 1px solid var(--line);
+  padding-left: 24px;
 }
+
 .allowance-pace strong {
-  font-size: 28px;
-  font-weight: 500;
+  font-size: 24px;
+  font-weight: 600;
+  letter-spacing: -0.025em;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
 }
-.allowance-pace span,
+
+.allowance-pace span {
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
+
 .allowance-pace small {
   font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
 }
-.financial-metrics .metric {
-  padding: 18px;
-}
-.financial-metrics .metric-label {
-  min-height: 32px;
-  letter-spacing: 0.6px;
-  gap: 6px;
-  line-height: 1.5;
-}
-.financial-metrics .metric-label > span {
-  flex-shrink: 0;
-}
+
 .financial-metrics .metric-value {
-  font-size: clamp(21px, 2.4vw, 30px);
+  font-size: clamp(20px, 2.1vw, 25px);
   white-space: normal;
   overflow-wrap: anywhere;
 }
+
 .planning-warning {
-  background: #fbefeb;
-  color: #9d453e;
-  border-color: #edcfc6;
+  background: var(--danger-soft);
+  color: var(--danger);
+  border-color: var(--danger-border);
+  border-left-color: var(--danger);
 }
+
+.planning-warning strong {
+  color: var(--danger);
+}
+
 .financial-overview .notice > p {
   margin: 0;
 }
+
+/* Panel-inset notices (e.g. Recent spending balance summary) */
+.panel > .notice {
+  margin: 0 20px 16px;
+}
+
+/* Goal Progress — clean side-by-side inset wells without heavy double cards */
 .goal-cards {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 16px;
-  padding: 0 24px 24px;
+  gap: 12px;
+  padding: 0 20px 20px;
 }
+
 .goal-card {
-  padding: 20px;
+  padding: 16px 18px;
   border: 1px solid var(--line);
-  border-radius: 9px;
+  border-radius: var(--radius-md);
+  background: var(--surface-subtle);
   min-width: 0;
 }
+
 .goal-heading {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
   gap: 8px;
 }
+
+.goal-heading svg {
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
 .goal-heading h3 {
   font-size: 14px;
   font-weight: 600;
   margin: 0;
 }
+
 .goal-heading > span {
   margin-left: auto;
 }
+
 .goal-amount {
-  margin: 20px 0 8px;
-  line-height: 1.6;
+  margin: 12px 0 4px;
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
 }
+
 .goal-amount strong {
-  font-size: 25px;
-  font-weight: 500;
+  font-size: 22px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: var(--ink);
 }
+
 .goal-amount > span {
   color: var(--muted);
   font-size: 12px;
 }
+
 .goal-annual {
-  margin: 20px 0 0;
+  margin: 14px 0 0;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
   font-size: 12px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-secondary);
 }
+
 .goal-card .form-help {
-  line-height: 1.6;
+  margin-top: 8px;
+  line-height: 1.45;
 }
+
+/* Two-column planning section */
 .planning-columns {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 20px;
+  gap: 16px;
 }
+
 .planning-category-list {
-  padding: 0 24px;
+  padding: 0 20px 6px;
 }
+
 .planning-category-list > button {
   display: block;
   width: 100%;
-  padding: 15px 0;
+  padding: 12px 6px;
+  margin: 0 -6px;
   border: 0;
   border-bottom: 1px solid var(--line);
+  border-radius: 4px;
   background: transparent;
   text-align: left;
   color: inherit;
+  transition: background 0.1s ease;
 }
+
 .planning-category-list > button:hover {
-  background: #f7f9f4;
+  background: var(--surface-subtle);
 }
+
 .planning-category-list > button:last-child {
   border-bottom: 0;
 }
+
 .planning-category-heading,
 .planning-category-caption {
   display: flex;
   justify-content: space-between;
   gap: 12px;
   font-size: 13px;
+  font-variant-numeric: tabular-nums;
 }
+
 .planning-category-heading > span {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
   gap: 7px;
+  font-weight: 500;
+  color: var(--ink);
 }
+
 .planning-category-heading i {
   width: 8px;
   height: 8px;
   border-radius: 50%;
+  flex-shrink: 0;
 }
+
 .planning-category-caption {
-  font-size: 11px;
-  color: var(--muted);
-  margin-top: 9px;
-  line-height: 1.6;
-}
-.planning-footer {
-  padding: 16px 24px;
   font-size: 12px;
-  line-height: 1.7;
-  margin: 0;
+  color: var(--muted);
+  margin-top: 4px;
+  line-height: 1.4;
 }
+
+.planning-footer {
+  padding: 12px 20px 16px;
+  font-size: 12px;
+  line-height: 1.5;
+  margin: 0;
+  border-top: 1px solid var(--line);
+}
+
 .planning-empty {
-  padding: 0 24px 24px;
+  padding: 0 20px 20px;
   color: var(--muted);
   font-size: 13px;
-  line-height: 1.7;
+  line-height: 1.55;
 }
+
+/* Commitments */
 .commitment-list {
-  padding: 0 24px;
+  padding: 0 20px;
 }
+
 .commitment-list > div {
   display: flex;
   justify-content: space-between;
+  align-items: baseline;
   gap: 14px;
-  padding: 13px 0;
+  padding: 11px 0;
   border-bottom: 1px solid var(--line);
   font-size: 13px;
+  font-variant-numeric: tabular-nums;
 }
+
+.commitment-list > div:last-child {
+  border-bottom: 0;
+}
+
 .commitment-list > div > div {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 2px;
 }
+
 .commitment-list small {
   color: var(--muted);
-  font-size: 11px;
-}
-.commitment-list .planning-empty {
-  padding: 0 0 16px;
-}
-.cash-check {
-  margin: 18px 24px 24px;
-  padding: 16px;
-  background: #f5f7f1;
-  border-radius: 8px;
   font-size: 12px;
-  line-height: 1.7;
 }
+
+.commitment-list .planning-empty {
+  padding: 0 0 14px;
+}
+
+.cash-check {
+  margin: 14px 20px 20px;
+  padding: 14px 16px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.cash-check.planning-warning {
+  background: var(--danger-soft);
+  border-color: var(--danger-border);
+}
+
 .cash-check p {
-  margin: 6px 0;
+  margin: 4px 0 6px;
 }
+
 .cash-check small {
   color: var(--muted);
+  font-size: 12px;
 }
+
+/* Recent Spending Balance Diverging Bars */
 .surplus-trend {
-  padding: 0 24px 20px;
+  padding: 0 20px 16px;
 }
+
 .surplus-trend > button {
   display: grid;
-  grid-template-columns: 120px minmax(40px, 1fr) 110px;
+  grid-template-columns: 116px minmax(40px, 1fr) 110px;
   align-items: center;
-  gap: 18px;
+  gap: 14px;
   border: 0;
+  border-radius: var(--radius-sm);
   background: transparent;
-  color: inherit;
-  font-size: 12px;
-  padding: 9px 0;
-  width: 100%;
+  color: var(--ink-secondary);
+  font-size: 13px;
+  padding: 7px 8px;
+  margin: 0 -8px;
+  width: calc(100% + 16px);
   text-align: left;
+  transition: background 0.1s ease;
 }
+
 .surplus-trend > button:hover {
-  background: #f7f9f4;
+  background: var(--surface-subtle);
+  color: var(--ink);
 }
+
 .surplus-trend strong {
   text-align: right;
   font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  color: var(--ink);
 }
+
+.surplus-trend strong.negative {
+  color: var(--danger);
+}
+
 .surplus-track {
-  height: 18px;
+  height: 14px;
   position: relative;
-  background: #f5f7f1;
-  border-radius: 3px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--line);
+  border-radius: 4px;
 }
+
 .surplus-track::after {
   content: "";
   position: absolute;
   left: 50%;
-  top: 0;
-  bottom: 0;
+  top: -1px;
+  bottom: -1px;
   width: 1px;
-  background: #c0c8ba;
+  background: var(--line-strong);
 }
+
 .surplus-track i {
   position: absolute;
-  top: 3px;
-  bottom: 3px;
-  background: #8fab76;
+  top: 2px;
+  bottom: 2px;
+  background: var(--green);
   border-radius: 2px;
 }
+
 .surplus-track i.deficit {
-  background: #bf514b;
+  background: var(--danger);
 }
+
 .planning-data-note {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 8px 14px;
   flex-wrap: wrap;
-  line-height: 1.6;
+  line-height: 1.5;
 }
+
 .planning-data-note > span {
-  flex: 1;
-  min-width: 200px;
-}
-.planning-footnote {
-  font-size: 11px;
-  line-height: 1.8;
-  color: var(--muted);
-  margin: 0;
-}
-.spending-plan-form {
-  padding: 0 24px 24px;
-}
-.spending-plan-form fieldset {
-  border: 0;
-  padding: 0;
-  margin: 24px 0 30px;
+  flex: 1 1 240px;
   min-width: 0;
 }
+
+.planning-footnote {
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--muted);
+  margin: 4px 0 0;
+}
+
+/* Spending Plan Form (Goals View) */
+.spending-plan-form {
+  padding: 0 20px 20px;
+}
+
+.spending-plan-form fieldset {
+  border: 0;
+  padding: 20px 0 0;
+  margin: 20px 0 0;
+  border-top: 1px solid var(--line);
+  min-width: 0;
+}
+
+.spending-plan-form fieldset:first-of-type {
+  border-top: 0;
+  padding-top: 4px;
+  margin-top: 0;
+}
+
 .spending-plan-form legend {
   font-size: 14px;
   font-weight: 600;
-  margin-bottom: 15px;
+  color: var(--ink);
+  margin-bottom: 12px;
   padding: 0;
 }
+
 .spending-plan-form label {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 6px;
   font-size: 12px;
   min-width: 0;
 }
+
 .spending-plan-form input,
 .spending-plan-form select {
   width: 100%;
   min-width: 0;
 }
+
 .spending-plan-form .form-help {
-  line-height: 1.7;
+  line-height: 1.5;
+  margin-top: 8px;
+}
+
+.spending-plan-form label .form-help {
   margin-top: 0;
 }
+
 .spending-plan-form .form-grid {
-  gap: 18px;
+  gap: 14px;
 }
+
 .plan-rows {
   display: flex;
   flex-direction: column;
-  gap: 16px;
-  margin: 18px 0;
+  gap: 12px;
+  margin: 14px 0;
 }
+
 .budget-edit-row {
   display: grid;
   grid-template-columns:
-    minmax(150px, 1.2fr) minmax(100px, 1fr) minmax(140px, 1fr)
-    30px;
+    minmax(150px, 1.2fr) minmax(100px, 1fr) minmax(150px, 1fr)
+    32px;
   align-items: end;
-  gap: 12px;
+  gap: 10px;
 }
+
 .bill-edit-row {
   display: grid;
   grid-template-columns:
-    minmax(140px, 1.3fr) minmax(80px, 0.8fr) 65px minmax(130px, 1fr)
-    minmax(120px, 1fr) 30px;
+    minmax(140px, 1.3fr) minmax(80px, 0.8fr) 72px minmax(130px, 1fr)
+    minmax(125px, 1fr) 32px;
   align-items: end;
-  gap: 12px;
+  gap: 10px;
 }
-.budget-edit-row .plan-checkbox {
+
+.spending-plan-form .plan-checkbox,
+.plan-checkbox {
+  display: flex;
   flex-direction: row;
   align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 400;
+  color: var(--ink);
+  cursor: pointer;
+}
+
+.budget-edit-row .plan-checkbox {
   align-self: center;
+  margin-top: 16px;
 }
+
 .plan-checkbox input {
-  width: auto;
+  width: 15px;
+  height: 15px;
+  accent-color: var(--green);
+  flex-shrink: 0;
+  margin: 0;
 }
+
 .plan-save {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 20px;
+  gap: 16px;
   border-top: 1px solid var(--line);
-  padding-top: 22px;
+  margin-top: 22px;
+  padding-top: 18px;
 }
+
 .plan-save .button {
   flex-shrink: 0;
 }
+
 @media (max-width: 1200px) {
   .bill-edit-row {
-    grid-template-columns: minmax(120px, 1fr) minmax(90px, 1fr) 70px;
-    padding: 16px;
+    grid-template-columns: minmax(120px, 1fr) minmax(90px, 1fr) 72px;
+    padding: 14px;
     border: 1px solid var(--line);
-    border-radius: 8px;
+    border-radius: var(--radius-md);
+    background: var(--surface-subtle);
   }
 }
+
 @media (max-width: 780px) {
   .allowance-panel {
-    padding: 22px;
-    gap: 18px;
+    padding: 18px;
+    gap: 16px;
     flex-wrap: wrap;
   }
   .allowance-pace {
     text-align: left;
     border-left: 0;
     padding-left: 0;
-    border-top: 1px solid #bacdac;
-    padding-top: 16px;
+    border-top: 1px solid var(--line);
+    padding-top: 14px;
     width: 100%;
+  }
+  .panel > .notice {
+    margin: 0 16px 14px;
   }
   .goal-cards,
   .planning-columns {
     grid-template-columns: 1fr;
   }
   .goal-cards {
-    padding: 0 18px 18px;
+    padding: 0 16px 16px;
   }
   .goal-heading > span {
     margin-left: 0;
@@ -399,32 +571,40 @@
     align-items: flex-start;
     flex-wrap: wrap;
   }
+  .planning-category-list,
+  .commitment-list {
+    padding: 0 16px;
+  }
+  .cash-check {
+    margin: 12px 16px 16px;
+  }
   .spending-plan-form {
-    padding: 0 18px 18px;
+    padding: 0 16px 16px;
   }
   .budget-edit-row {
     grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
     padding: 14px;
     border: 1px solid var(--line);
-    border-radius: 8px;
+    border-radius: var(--radius-md);
+    background: var(--surface-subtle);
   }
-  .budget-edit-row > button {
+  .budget-edit-row .plan-checkbox {
+    margin-top: 0;
+  }
+  .budget-edit-row > button,
+  .bill-edit-row > button {
     justify-self: end;
   }
   .bill-edit-row {
     grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   }
-  .bill-edit-row > button {
-    justify-self: end;
+  .surplus-trend {
+    padding: 0 16px 14px;
   }
   .surplus-trend > button {
-    grid-template-columns: 90px minmax(30px, 1fr) 88px;
+    grid-template-columns: 88px minmax(30px, 1fr) 86px;
     gap: 8px;
-    font-size: 11px;
-  }
-  .surplus-trend {
-    padding-left: 18px;
-    padding-right: 18px;
+    font-size: 12px;
   }
   .plan-save {
     flex-direction: column;

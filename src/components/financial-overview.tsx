@@ -4,6 +4,7 @@ import {
   CalendarDays,
   Landmark,
   Target,
+  TrendingUp,
   WalletCards,
 } from "lucide-react";
 import { monthLabel } from "../lib/dates";
@@ -14,6 +15,7 @@ import {
   useData,
   Loading,
   ErrorMessage,
+  Badge,
   SectionTitle,
   TextLink,
   dateTime,
@@ -36,22 +38,34 @@ export function GoalProgress({
         const goal = data.outlook[kind];
         const fmt = amountFormatter(currency, percentages, goal.target);
         const annualFmt = amountFormatter(currency, percentages, goal.annual);
+        const statusLabel =
+          goal.target > 0
+            ? goal.remaining === 0
+              ? goal.net >= goal.target
+                ? "Funded"
+                : "Pending completion"
+              : "Contribution needed"
+            : goal.annual > 0
+              ? "Annual goal funded"
+              : "No target set";
+        const statusVariant =
+          goal.target > 0
+            ? goal.remaining === 0
+              ? "success"
+              : "warning"
+            : goal.annual > 0
+              ? "success"
+              : "neutral";
         return (
           <article className="goal-card" key={kind}>
             <div className="goal-heading">
-              <Landmark size={18} />
+              {kind === "investment" ? (
+                <TrendingUp size={16} />
+              ) : (
+                <Landmark size={16} />
+              )}
               <h3>{kind === "investment" ? "Investments" : "Pension"}</h3>
-              <span className="muted small">
-                {goal.target > 0
-                  ? goal.remaining === 0
-                    ? goal.net >= goal.target
-                      ? "Funded"
-                      : "Pending completion"
-                    : "Contribution needed"
-                  : goal.annual > 0
-                    ? "Annual goal funded"
-                    : "No target set"}
-              </span>
+              <Badge variant={statusVariant}>{statusLabel}</Badge>
             </div>
             <p className="goal-amount">
               <strong>{fmt(goal.net)}</strong>
@@ -199,9 +213,11 @@ export function FinancialOverviewView({
         </TextLink>
       </div>
       {!bankAccounts.length && (
-        <div className="notice">
-          Connect your bank for a fuller overview, or keep recording cash
-          entries.{" "}
+        <div className="notice subtle">
+          <span>
+            Connect your bank for a fuller overview, or keep recording cash
+            entries.
+          </span>
           <TextLink onClick={() => ctx.navigate("/connections")}>
             Connect a bank
           </TextLink>
@@ -214,12 +230,12 @@ export function FinancialOverviewView({
         <div>
           <span className="eyebrow">
             {past
-              ? "MONTH-END SPENDING HEADROOM"
-              : "REMAINING SPENDING ALLOWANCE"}
+              ? "Month-end spending headroom"
+              : "Remaining spending allowance"}
           </span>
           <h2>
             {allowance === null
-              ? "Give your money a plan"
+              ? "No spending plan set"
               : allowance < 0
                 ? `${fmt(-allowance)} short of your plan`
                 : `${fmt(allowance)} ${past ? "under your limit" : "left to spend"}`}
@@ -259,10 +275,12 @@ export function FinancialOverviewView({
           </div>
         )}
       {!data.saved && (
-        <div className="notice">
-          {data.inheritedFrom
-            ? `Using your ${monthLabel(data.inheritedFrom)} spending plan as a starting point (bills reset to unpaid). `
-            : "No plan saved for this month. Figures use received income and recorded spending until you add a plan. "}
+        <div className="notice subtle">
+          <span>
+            {data.inheritedFrom
+              ? `Using your ${monthLabel(data.inheritedFrom)} spending plan as a starting point (bills reset to unpaid).`
+              : "No plan saved for this month. Figures use received income and recorded spending until you add a plan."}
+          </span>
           <TextLink onClick={() => ctx.navigate("/goals")}>
             {data.inheritedFrom ? "Review & save plan" : "Set up this month"}
           </TextLink>
@@ -270,28 +288,28 @@ export function FinancialOverviewView({
       )}
       <div className="metric-grid financial-metrics">
         <OverviewMetric
-          label="LIVING EXPENSES"
+          label="Living expenses"
           amount={data.spending}
           formatAmount={fmt}
           caption={`${fmt(data.income)} income received · refunds included`}
           icon={<ArrowUpRight size={16} />}
         />
         <OverviewMetric
-          label="SURPLUS BEFORE CONTRIBUTIONS"
+          label="Surplus before contributions"
           amount={outlook.surplus}
           formatAmount={fmt}
           caption="Received income minus living expenses"
           icon={<WalletCards size={16} />}
         />
         <OverviewMetric
-          label="REMAINING AFTER CONTRIBUTIONS"
+          label="Remaining after contributions"
           amount={outlook.afterContributions}
           formatAmount={fmt}
           caption="Actual surplus after net investments and pension"
           icon={<Target size={16} />}
         />
         <OverviewMetric
-          label={past ? "SPENDING LIMIT" : "EXPECTED MONTH-END SPENDING"}
+          label={past ? "Spending limit" : "Expected month-end spending"}
           amount={
             past
               ? outlook.spendingLimit

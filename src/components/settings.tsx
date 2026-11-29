@@ -837,33 +837,35 @@ export function SettingsView({ context: ctx }: { context: AppContext }) {
           title="Review queue"
           description="Choose whether missing receipts flag transactions for review."
         />
-        <label className="plan-checkbox">
-          <input
-            type="checkbox"
-            checked={s.receiptReviewRequired}
-            onChange={async (event) => {
-              setError(null);
-              try {
-                await api("settings/review", {
-                  receiptReviewRequired: event.target.checked,
-                });
-                ctx.refresh();
-                ctx.notify(
-                  event.target.checked
-                    ? "Missing receipts will be flagged in Review."
-                    : "Review now focuses on uncategorized spending and unverified income.",
-                );
-              } catch (e) {
-                setError((e as Error).message);
-              }
-            }}
-          />
-          Require receipts for expenses in Review
-        </label>
-        <p className="form-help">
-          Turn this off if you only want Review to highlight uncategorized
-          expenses and unrecognized incoming payments.
-        </p>
+        <div className="padded-form">
+          <label className="checkbox">
+            <input
+              type="checkbox"
+              checked={s.receiptReviewRequired}
+              onChange={async (event) => {
+                setError(null);
+                try {
+                  await api("settings/review", {
+                    receiptReviewRequired: event.target.checked,
+                  });
+                  ctx.refresh();
+                  ctx.notify(
+                    event.target.checked
+                      ? "Missing receipts will be flagged in Review."
+                      : "Review now focuses on uncategorized spending and unverified income.",
+                  );
+                } catch (e) {
+                  setError((e as Error).message);
+                }
+              }}
+            />
+            Require receipts for expenses in Review
+          </label>
+          <p className="form-help">
+            Turn this off if you only want Review to highlight uncategorized
+            expenses and unrecognized incoming payments.
+          </p>
+        </div>
       </section>
       <section className="panel">
         <SectionTitle

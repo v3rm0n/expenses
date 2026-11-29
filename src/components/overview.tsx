@@ -132,20 +132,20 @@ export function PeriodOverview({
       </div>
       <div className="metric-grid">
         <Metric
-          label="NET SPENDING"
+          label="Net spending"
           value={fmt(totals.spending)}
           caption="Booked expenses minus refunds"
           icon={<ArrowUpRight size={16} />}
           featured
         />
         <Metric
-          label="INCOME"
+          label="Income"
           value={fmt(totals.income)}
           caption={`${fmt(Math.round(totals.income / months))}/mo average · excluding transfers`}
           icon={<ArrowDownLeft size={16} />}
         />
         <Metric
-          label="MONTHLY AVERAGE"
+          label="Monthly average"
           value={fmt(Math.round(totals.spending / months))}
           caption={
             totals.spendingRate !== null
@@ -155,7 +155,7 @@ export function PeriodOverview({
           icon={<CalendarDays size={16} />}
         />
         <Metric
-          label="NET CASH FLOW"
+          label="Net cash flow"
           value={fmt(totals.afterContributions)}
           caption={
             totals.savingsRate !== null
@@ -259,8 +259,8 @@ export function PeriodOverview({
                     cy="100"
                     r="76"
                     fill="none"
-                    stroke="#edf1e7"
-                    strokeWidth="22"
+                    stroke="#eceee9"
+                    strokeWidth="20"
                   />
                   {segments.map((segment) => (
                     <g
@@ -285,8 +285,8 @@ export function PeriodOverview({
                         r="76"
                         fill="none"
                         stroke={segment.color}
-                        strokeWidth={category === segment.id ? 28 : 22}
-                        opacity={category && category !== segment.id ? 0.35 : 1}
+                        strokeWidth={category === segment.id ? 26 : 20}
+                        opacity={category && category !== segment.id ? 0.3 : 1}
                         pathLength="100"
                         strokeDasharray={`${segment.span} ${100 - segment.span}`}
                         strokeDashoffset={-segment.offset}
@@ -296,7 +296,7 @@ export function PeriodOverview({
                   ))}
                 </svg>
                 <div className="donut-center">
-                  <span>NET SPENDING</span>
+                  <span>Net spending</span>
                   <strong>{fmt(breakdownTotal)}</strong>
                   <small>{periodLabel}</small>
                 </div>
@@ -483,10 +483,10 @@ export function ContributionHistory({
   const contributionKinds = [
     {
       kind: "investment",
-      label: "INVESTMENT TRANSFERS",
+      label: "Investment transfers",
       totals: data.investment,
     },
-    { kind: "pension", label: "PENSION CONTRIBUTIONS", totals: data.pension },
+    { kind: "pension", label: "Pension contributions", totals: data.pension },
   ].filter(
     ({ totals }) => totals.history_contributed || totals.history_withdrawn,
   );
@@ -747,10 +747,10 @@ function CashFlowChart({
                     key === "spending"
                       ? "var(--green)"
                       : key === "income"
-                        ? "#a7bca2"
-                        : "linear-gradient(90deg, var(--green) 50%, #bf514b 50%)",
+                        ? "#9ab4a6"
+                        : "linear-gradient(90deg, var(--green) 50%, var(--danger) 50%)",
                   ...(key === "cumulativeNetCashFlow"
-                    ? { width: 18, height: 3, borderRadius: 0 }
+                    ? { width: 16, height: 3, borderRadius: 2 }
                     : {}),
                 }}
               />
@@ -763,19 +763,6 @@ function CashFlowChart({
           ),
         )}
       </div>
-      {series.cumulativeNetCashFlow && (
-        <div
-          className="analysis-series"
-          style={{ fontSize: 11, color: "var(--muted)" }}
-        >
-          <span>
-            <i style={{ background: "var(--green)" }} /> Positive net cash
-          </span>
-          <span>
-            <i style={{ background: "#bf514b" }} /> Negative net cash
-          </span>
-        </div>
-      )}
       <svg
         className="analysis-chart"
         viewBox={`0 0 ${width} 250`}
@@ -797,13 +784,13 @@ function CashFlowChart({
             <polygon
               points={cashArea}
               fill="var(--green)"
-              fillOpacity="0.09"
+              fillOpacity="0.08"
               clipPath={`url(#${clipId}-positive)`}
             />
             <polygon
               points={cashArea}
-              fill="#bf514b"
-              fillOpacity="0.09"
+              fill="var(--danger)"
+              fillOpacity="0.08"
               clipPath={`url(#${clipId}-negative)`}
             />
           </g>
@@ -840,7 +827,7 @@ function CashFlowChart({
                 rx="6"
                 fill={
                   selected === point.month || hover === point.month
-                    ? "var(--soft)"
+                    ? "var(--surface-hover)"
                     : "transparent"
                 }
               />
@@ -857,7 +844,7 @@ function CashFlowChart({
                     width="22"
                     height={Math.abs(scale.y(point[key]) - scale.y(0))}
                     rx="3"
-                    fill={key === "spending" ? "var(--green)" : "#a7bca2"}
+                    fill={key === "spending" ? "var(--green)" : "#9ab4a6"}
                   />
                 ))}
               <text x={x} y="232" textAnchor="middle" className="analysis-axis">
@@ -873,8 +860,10 @@ function CashFlowChart({
                 <polyline
                   key={sign}
                   fill="none"
-                  stroke={sign === "positive" ? "var(--green)" : "#bf514b"}
-                  strokeWidth="3"
+                  stroke={
+                    sign === "positive" ? "var(--green)" : "var(--danger)"
+                  }
+                  strokeWidth="2.5"
                   strokeLinejoin="round"
                   strokeLinecap="round"
                   vectorEffect="non-scaling-stroke"
@@ -888,11 +877,13 @@ function CashFlowChart({
                 key={point.month}
                 cx={chartX(index, points.length)}
                 cy={scale.y(point.cumulativeNetCashFlow)}
-                r={selected === point.month || hover === point.month ? 6 : 4}
+                r={
+                  selected === point.month || hover === point.month ? 5.5 : 3.5
+                }
                 fill="var(--surface)"
                 stroke={
                   point.cumulativeNetCashFlow < 0
-                    ? "#bf514b"
+                    ? "var(--danger)"
                     : point.cumulativeNetCashFlow > 0
                       ? "var(--green)"
                       : "var(--muted)"
@@ -914,7 +905,7 @@ function CashFlowChart({
               style={{
                 color:
                   detail.cumulativeNetCashFlow < 0
-                    ? "#bf514b"
+                    ? "var(--danger)"
                     : detail.cumulativeNetCashFlow > 0
                       ? "var(--green)"
                       : "var(--muted)",

@@ -358,9 +358,6 @@ export function EntryTable({
                       )
                     }
                   >
-                    <span className="merchant-avatar">
-                      {initials(entry.merchant_group || entry.merchant)}
-                    </span>
                     <span>
                       <strong>{entry.merchant_group || entry.merchant}</strong>
                       {entry.merchant_group &&
@@ -402,7 +399,11 @@ export function EntryTable({
                 ) : entry.allocations.length > 1 ? (
                   <Badge>{entry.allocations.length} categories</Badge>
                 ) : (
-                  <Badge>{entry.kind.replace("_", " ")}</Badge>
+                  <Badge>
+                    {entry.kind
+                      .replace("_", " ")
+                      .replace(/^./, (char) => char.toUpperCase())}
+                  </Badge>
                 )}
               </td>
               <td className="entry-account muted small">
