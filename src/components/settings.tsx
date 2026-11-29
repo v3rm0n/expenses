@@ -760,6 +760,7 @@ export function RulesView({ context: ctx }: { context: AppContext }) {
 }
 type Settings = {
   importStartDate: string;
+  receiptReviewRequired: boolean;
   appUrl: string;
   bankingRedirect: string;
   port: number;
@@ -831,6 +832,39 @@ export function SettingsView({ context: ctx }: { context: AppContext }) {
     <div className="view-stack">
       <ErrorMessage message={error || settings.error} />
       <MerchantGroups context={ctx} />
+      <section className="panel">
+        <SectionTitle
+          title="Review queue"
+          description="Choose whether missing receipts flag transactions for review."
+        />
+        <label className="plan-checkbox">
+          <input
+            type="checkbox"
+            checked={s.receiptReviewRequired}
+            onChange={async (event) => {
+              setError(null);
+              try {
+                await api("settings/review", {
+                  receiptReviewRequired: event.target.checked,
+                });
+                ctx.refresh();
+                ctx.notify(
+                  event.target.checked
+                    ? "Missing receipts will be flagged in Review."
+                    : "Review now focuses on uncategorized spending and unverified income.",
+                );
+              } catch (e) {
+                setError((e as Error).message);
+              }
+            }}
+          />
+          Require receipts for expenses in Review
+        </label>
+        <p className="form-help">
+          Turn this off if you only want Review to highlight uncategorized
+          expenses and unrecognized incoming payments.
+        </p>
+      </section>
       <section className="panel">
         <SectionTitle
           title="Import period"

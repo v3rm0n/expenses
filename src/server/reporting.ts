@@ -1,7 +1,10 @@
 import { query, type DB, pool } from "./db";
 import { validDate, parseMoney } from "../lib/money";
 import { AppError } from "./errors";
-import { transactionNeedsReview } from "./transaction-review";
+import {
+  receiptReviewRequired,
+  transactionNeedsReviewSql,
+} from "./transaction-review";
 import { transactionVisible, journalVisible } from "./account-visibility";
 import type {
   Contributions,
@@ -184,7 +187,10 @@ export async function spendingAnalysis(
   };
 }
 
-export function transactionFilters(params: URLSearchParams) {
+export function transactionFilters(
+  params: URLSearchParams,
+  requireReceipts = true,
+) {
   const values: unknown[] = [],
     conditions: string[] = ["t.status<>'SUPERSEDED'", transactionVisible];
   const add = (condition: string, value: unknown) => {
@@ -235,11 +241,14 @@ export function transactionFilters(params: URLSearchParams) {
     conditions.push(
       "EXISTS(SELECT 1 FROM receipt_payments rp WHERE rp.transaction_id=t.id)",
     );
-  if (params.get("review") === "true") conditions.push(transactionNeedsReview);
+  if (params.get("review") === "true")
+    conditions.push(transactionNeedsReviewSql(requireReceipts));
   return { where: conditions.join(" AND "), values };
 }
 export async function transactionList(params: URLSearchParams, db: DB = pool) {
-  const { where, values } = transactionFilters(params);
+  const requireReceipts =
+    params.get("review") === "true" ? await receiptReviewRequired(db) : true;
+  const { where, values } = transactionFilters(params, requireReceipts);
   // Totals cover booked payments only, matching Overview. With a category
   // filter, the category's share of split payments is totalled separately.
   const category = params.get("category");
@@ -384,8 +393,9 @@ export async function applicationState() {
   const currencies = await query(
     "SELECT DISTINCT currency FROM (SELECT currency FROM transactions UNION SELECT currency FROM accounts UNION SELECT currency FROM ledger_accounts UNION SELECT currency FROM receipts UNION SELECT 'EUR') x WHERE currency IS NOT NULL ORDER BY currency",
   );
+  const reviewSql = transactionNeedsReviewSql(await receiptReviewRequired());
   const [review] = await query(`SELECT
-    (SELECT count(*)::int FROM transactions t WHERE ${transactionNeedsReview}) AS transactions,
+    (SELECT count(*)::int FROM transactions t WHERE ${reviewSql}) AS transactions,
     (SELECT count(*)::int FROM receipts r WHERE status IN ('review','ready') OR status='matched' AND coalesce((SELECT sum(p.amount) FROM receipt_payments p WHERE p.receipt_id=r.id),0)<abs(r.total)) AS receipts,
     (SELECT count(*)::int FROM inbound_emails WHERE status IN ('review','error')) AS emails`);
   return {

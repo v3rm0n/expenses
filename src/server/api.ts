@@ -14,7 +14,11 @@ import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { config } from "./config";
 import { setReceiptRequirements } from "./receipt-requirements";
-import { transactionReviewQueue } from "./transaction-review";
+import {
+  receiptReviewRequired,
+  saveReceiptReviewRequired,
+  transactionReviewQueue,
+} from "./transaction-review";
 import { importAmazonPack, MAX_AMAZON_PACK_SIZE } from "./amazon";
 import {
   similarTransactions,
@@ -1401,7 +1405,15 @@ export async function handleApi(
         inboundUrl: `${config.appUrl}/api/inbound/email`,
         lidl: await lidlStatus(),
         importStartDate: await importStartDate(),
+        receiptReviewRequired: await receiptReviewRequired(),
       });
+    }
+    if (route === "settings/review" && method === "POST") {
+      const input = z
+        .object({ receiptReviewRequired: z.boolean() })
+        .strict()
+        .parse(await request.json());
+      return json(await saveReceiptReviewRequired(input.receiptReviewRequired));
     }
     if (route === "settings/import-window" && method === "POST") {
       const input = z
