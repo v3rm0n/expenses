@@ -27,6 +27,35 @@ export function cumulativeCashFlow(months: MonthlyTotals[]) {
   }));
 }
 
+export function earnSpendSummary(months: MonthlyTotals[]) {
+  const income = months.reduce((sum, point) => sum + point.income, 0);
+  const spending = months.reduce((sum, point) => sum + point.spending, 0);
+  const contributions = months.reduce(
+    (sum, point) => sum + point.investment + point.pension,
+    0,
+  );
+  const surplus = income - spending;
+  const afterContributions = surplus - contributions;
+  const activeMonths = months.filter(
+    (point) =>
+      point.income !== 0 ||
+      point.spending !== 0 ||
+      point.investment !== 0 ||
+      point.pension !== 0,
+  ).length;
+  return {
+    months: months.length,
+    activeMonths,
+    income,
+    spending,
+    contributions,
+    surplus,
+    afterContributions,
+    spendingRate: income > 0 ? (spending / income) * 100 : null,
+    savingsRate: income > 0 ? (surplus / income) * 100 : null,
+  };
+}
+
 export type SpendingAnalysis = {
   month: string;
   currency: string;

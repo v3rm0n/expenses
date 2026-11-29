@@ -13,6 +13,7 @@ import { monthLabel } from "../lib/dates";
 import {
   analysisBreakdown,
   cumulativeCashFlow,
+  earnSpendSummary,
   type SpendingAnalysis,
   type MonthlyTotals,
 } from "../lib/spending-analysis";
@@ -56,14 +57,7 @@ export function PeriodOverview({
         {loading && <Loading />}
       </>
     );
-  const totals = data.months.reduce(
-    (sum, point) => ({
-      spending: sum.spending + point.spending,
-      income: sum.income + point.income,
-      contributions: sum.contributions + point.investment + point.pension,
-    }),
-    { spending: 0, income: 0, contributions: 0 },
-  );
+  const totals = earnSpendSummary(data.months);
   const percentages = ctx.showPercentages ?? false;
   const base = data.months.reduce(
     (sum, point) => sum + Math.max(0, point.spending),
@@ -147,19 +141,27 @@ export function PeriodOverview({
         <Metric
           label="INCOME"
           value={fmt(totals.income)}
-          caption="Incoming payments, excluding transfers"
+          caption={`${fmt(Math.round(totals.income / months))}/mo average · excluding transfers`}
           icon={<ArrowDownLeft size={16} />}
         />
         <Metric
           label="MONTHLY AVERAGE"
           value={fmt(Math.round(totals.spending / months))}
-          caption={`Net spending divided by ${months} ${months === 1 ? "month" : "months"}`}
+          caption={
+            totals.spendingRate !== null
+              ? `${totals.spendingRate.toFixed(1)}% of income spent over ${months} ${months === 1 ? "month" : "months"}`
+              : `Net spending divided by ${months} ${months === 1 ? "month" : "months"}`
+          }
           icon={<CalendarDays size={16} />}
         />
         <Metric
           label="NET CASH FLOW"
-          value={fmt(totals.income - totals.spending - totals.contributions)}
-          caption={`${fmt(totals.contributions)} net investment & pension contributions included`}
+          value={fmt(totals.afterContributions)}
+          caption={
+            totals.savingsRate !== null
+              ? `${totals.savingsRate.toFixed(1)}% saved before contributions · ${fmt(totals.contributions)} invested & pension`
+              : `${fmt(totals.contributions)} net investment & pension contributions included`
+          }
           icon={<WalletCards size={16} />}
         />
       </div>

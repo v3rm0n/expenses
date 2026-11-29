@@ -2,6 +2,7 @@ import { expect, it } from "vitest";
 import {
   analysisBreakdown,
   cumulativeCashFlow,
+  earnSpendSummary,
   type SpendingAnalysis,
 } from "../../src/lib/spending-analysis";
 
@@ -31,6 +32,33 @@ it("accumulates net cash flow including refunds, contributions and withdrawals a
       (point) => point.cumulativeNetCashFlow,
     ),
   ).toEqual([12500, 12500]);
+  const summary = earnSpendSummary(months);
+  expect(summary).toMatchObject({
+    months: 3,
+    activeMonths: 2,
+    income: 20000,
+    spending: 14000,
+    contributions: 1000,
+    surplus: 6000,
+    afterContributions: 5000,
+    spendingRate: 70,
+    savingsRate: 30,
+  });
+  expect(
+    earnSpendSummary([
+      {
+        month: "2026-01",
+        income: 0,
+        spending: 5000,
+        investment: 0,
+        pension: 0,
+      },
+    ]),
+  ).toMatchObject({
+    surplus: -5000,
+    spendingRate: null,
+    savingsRate: null,
+  });
 });
 
 it("keeps split purchases and refunds in the correct month, category and merchant", () => {

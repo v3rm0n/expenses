@@ -8,6 +8,7 @@ import {
 } from "lucide-react";
 import { monthLabel } from "../lib/dates";
 import { amountFormatter } from "../lib/amount-display";
+import { earnSpendSummary } from "../lib/spending-analysis";
 import type { FinancialOverview } from "../lib/spending-plan";
 import {
   useData,
@@ -163,6 +164,12 @@ export function FinancialOverviewView({
     .filter((row) => row.amount !== 0 || row.budget !== null || row.overrun > 0)
     .slice(0, 5);
   const query = `from=${ctx.month}-01&to=${ctx.month}-${String(outlook.days).padStart(2, "0")}&currency=${ctx.currency}`;
+  const trendSummary = earnSpendSummary(data.trend);
+  const trendFmt = amountFormatter(
+    ctx.currency,
+    percentages,
+    Math.max(0, trendSummary.income),
+  );
   const trendMax = Math.max(
     1,
     ...data.trend.map((point) => Math.abs(point.income - point.spending)),
@@ -512,6 +519,26 @@ export function FinancialOverviewView({
             </TextLink>
           }
         />
+        {trendSummary.activeMonths > 0 && (
+          <div
+            className={`notice ${trendSummary.surplus < 0 ? "planning-warning" : ""}`}
+          >
+            <p>
+              <strong>
+                {trendSummary.months}-month total:{" "}
+                {trendSummary.surplus < 0
+                  ? `${trendFmt(-trendSummary.surplus)} overspent`
+                  : `${trendFmt(trendSummary.surplus)} surplus`}
+              </strong>{" "}
+              ({trendFmt(trendSummary.income)} earned ·{" "}
+              {trendFmt(trendSummary.spending)} living expenses
+              {trendSummary.spendingRate !== null &&
+                trendSummary.savingsRate !== null &&
+                ` · ${trendSummary.spendingRate.toFixed(1)}% of income spent · ${trendSummary.savingsRate.toFixed(1)}% saved`}
+              ).
+            </p>
+          </div>
+        )}
         <div className="surplus-trend">
           {data.trend.map((point) => {
             const surplus = point.income - point.spending;
