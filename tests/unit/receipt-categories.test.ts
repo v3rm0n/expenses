@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { productCategory } from "../../src/lib/classification";
+import {
+  productCategory,
+  isSweetProduct,
+  merchantCategory,
+} from "../../src/lib/classification";
 import { parseAmazonReceipt } from "../../src/lib/amazon-receipt";
 import {
   parseWoltReceipt,
@@ -41,12 +45,99 @@ describe("receipt categorization", () => {
     ["Grite paberkäterätt Blossom", "household"],
     ["SAN.SILIKOON FOME 310ML", "home_improvement"],
     ["Hooajaline lillekimp", "gifts"],
+    ["Alufix nööritavad prügikotid 35L, 25tk", "household"],
+    ["Majapid.pab. Rimi 2-kih. 600 leh.", "household"],
+    ["Lehträtikud Rimi Smart, 2 kih., 120tk", "household"],
+    ["Küpsetuspaber leht", "household"],
+    ["Toidukile Supreme", "household"],
+    ["Biolagunev kott, Rimi", "household"],
+    ["Losjoon Kakaovõi", "personal_care"],
+    ["Ziaja kreemjas intiimpesugeel niisutav", "personal_care"],
+    ["Mulieres looduslik pesugeel", "household"],
+    ["Niisked salvrätikud Water Wipes beebid. 48tk", "children"],
+    ["3-vil.pud. raua. õun-pirn-pohl Nogel öko 100g", "children"],
+    ["Kaerapud. porg-apr-pirn-õun Nogel &ko 100g", "children"],
+    ["Batcon Hipp oun-banaan-kaer 12k 23g", "children"],
+    ["Puuvil.Jogur.Kirsib.Oko Hipp Al.la 23gr", "children"],
+    ["Lusikas scojustundlik Baboo 4k+ 2tk", "children"],
+    [
+      "Fluorecare Sars-Cov2 + A/B gripp + RSV antigeeni kiirtest ninast",
+      "health",
+    ],
+    ["Asept antiseptiline sprei 0,1% 100ml", "health"],
+    ["Toidul. vitam. C ICA ananassi maits. 20tabl.", "health"],
+    ["Jääkuubikud puhastatud veest Rimi 1kg", "groceries"],
+    ["WC puhastusvahend Domestos tsitrus", "household"],
+    ["Hambavahepuhasti jordan 3in1 36 tk", "personal_care"],
+    ["Sokolaadivahvlid Kinder Bueno Mini 108g", "sweets"],
   ])(
     "classifies %s without broad substring collisions",
     (description, category) => {
       expect(productCategory(description)).toBe(category);
     },
   );
+  it.each([
+    "Kalev Bitter eriti tume šokolaad 56% 100g",
+    "SHOK.BATOON KOOKOSE 40G",
+    "Küpsised Digestive Gullon 400g",
+    "Kadakamarja-maasika toorjuustukook",
+    "diskotamas Kookospiima-sidrunheinakook mõnusa mangoga",
+    "Croissant pistaats",
+    "Churros (5tk) & soolakaramellikaste",
+    "Jäätis vanilli Vanilla Ninja 80g",
+    "❄ Jäämari pulgajäätis kookose karamell meresoolaga",
+    "Maiuspala 175g",
+    "Piima- ja valge šoko",
+    "GRANDINO kolme šok",
+    "Mango-passioni jää",
+    "Karamelli-meresool",
+  ])("separates dessert %s from groceries", (description) => {
+    expect(productCategory(description)).toBe("sweets");
+  });
+  it.each([
+    "Proteiinibatoon šok. magusain. Nicks 50g",
+    "Barebells batoon Cookies and Cream",
+    "Nicks pähklibatoon krõbe mandel vegan",
+    "Juustuküpsis",
+    "Riisivahvlid",
+    "Avokaado söömisküps Rimi",
+    "Koogi küünlad 20tk",
+    "Kookosjook lahja Santa Maria 250ml",
+    "💫 UUS: 25 pitsa minipannkooki",
+    "Santa Maria nisutortiljad suured",
+    "Suitsulihapirukas",
+    "Karastusjook šokolaadimaitseline",
+    "Datlid Cookie Dough",
+    "Sidrunijäätee",
+  ])("keeps %s outside sweets", (description) => {
+    expect(isSweetProduct(description)).toBe(false);
+    expect(productCategory(description)).not.toBe("sweets");
+  });
+  it.each([
+    ["IF P&C INSURANCE AS", ""],
+    ["MKK*ekindlustus.if.ee", ""],
+    [
+      "SEB Life and Pension Baltic SE Eesti filiaal",
+      "SEB laenukaitse kindlustuse maksekorraldus",
+    ],
+    ["IF P.C INSURANCE AS", "Ebaselge makse tagastus"],
+  ])("recognizes insurance at %s", (merchant, description) => {
+    expect(merchantCategory(merchant, description)).toBe("insurance");
+  });
+  it("does not treat ordinary bank payments as insurance", () => {
+    expect(merchantCategory("SEB", "Laenu põhiosa")).not.toBe("insurance");
+    expect(merchantCategory("Unknown", "", "6300")).toBe("insurance");
+  });
+  it("separates restaurant desserts from meals on Wolt receipts", () => {
+    const receipt = parseWoltReceipt(
+      woltReceiptText()
+        .replace("Burger with fries", "Chocolate cake")
+        .replace("Burger 24%", "Chocolate cake 24%")
+        .replace("with fries", ""),
+    );
+    expect(receipt?.valid).toBe(true);
+    expect(receipt?.items[0].categoryId).toBe("sweets");
+  });
   it("reallocates vouchers after product overrides and keeps deposits out", () => {
     const item = (
       description: string,

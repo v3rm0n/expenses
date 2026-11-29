@@ -122,8 +122,9 @@ export function parseWoltReceipt(text: string): ParsedReceipt | null {
   const category = (description: string) => {
     const product = productCategory(description);
     if (groceries) return product === "uncategorized" ? "groceries" : product;
-    if (product === "deposits" || product === "gifts") return product;
-    // Wine sauces and cakes belong to the meal, while separately ordered
+    if (product === "deposits" || product === "gifts" || product === "sweets")
+      return product;
+    // Wine sauces belong to the meal, while separately ordered
     // alcoholic drinks are identified by their volume or alcohol strength.
     if (
       product === "alcohol" &&

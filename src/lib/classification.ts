@@ -30,6 +30,7 @@ export function merchantCategory(
 ): string {
   const text = normalize(`${merchant} ${description}`);
   const patterns: [RegExp, string][] = [
+    [/kindlust|insurance|\blaenukaitse\b/, "insurance"],
     [
       /netflix|spotify|apple\.com\/bill|youtube premium|adobe|icloud|openai/,
       "subscriptions",
@@ -62,6 +63,7 @@ export function merchantCategory(
       "5541": "transport",
       "4111": "transport",
       "5912": "health",
+      "6300": "insurance",
       "5311": "other",
       "5734": "subscriptions",
     };
@@ -69,6 +71,21 @@ export function merchantCategory(
   }
   return "uncategorized";
 }
+
+// Keep drinks, nutrition bars, and savory foods out of the dessert category.
+export function isSweetProduct(description: string): boolean {
+  const text = normalize(description);
+  if (
+    /proteiin|protein|prot\.\s*bat|barebells|barbells|pähklibatoon|kaerabatoon|müslib|datlid|\bdates\b|karastusjook|limonaad|jäätee|iced tea|šokolaadipiim|chocolate milk|kakaojook|juustuküpsis|riisivahv|küpsetuspaber|koogi küün|pitsa|tortilla|tortilja|broileri|toorsuitsupeekon/.test(
+      text,
+    )
+  )
+    return false;
+  return /[šs]okola|[šs]ok\.|shok|šok\b|šoko\b|choc|kommid|komm\b|kummikomm|vahukomm|mai[uü]spala|küpsis|küpsised|biscuit|biskviit|cookie|brownie|kook(?!os)|tort(?!il)|ekleer|croissant|churros|jäät|jaatis|jäämari|jaemari|plombiir|koorejä|mango-passioni jää|^karamelli-meresool$|vahvlipalad|geisha|kinder maxi king|mesikäpp maisipall|maisipallid iirises/.test(
+    text,
+  );
+}
+
 export function productCategory(description: string): string {
   const text = normalize(description);
   if (
@@ -78,16 +95,21 @@ export function productCategory(description: string): string {
   )
     return "deposits";
   if (
-    /huggies|pampers|napp(?:y|ies)|diaper|treppenschutzgitter|windel|mähk|põnn|mahe raudne|laste hambahari|hambahari lastele|hambapasta lastele|oral-b kids|beebisalvr|babycool/.test(
+    /huggies|pampers|napp(?:y|ies)|diaper|treppenschutzgitter|windel|mähk|põnn|mahe raudne|laste hambahari|hambahari lastele|hambapasta lastele|oral-b kids|beebisalvr|babycool|water wipes|\bhipp\b|\bbaboo\b|\bn[oõ]gel\b.*(?:pud|pür)|(?:pud|pür).*\bn[oõ]gel\b/.test(
       text,
     )
   )
     return "children";
   if (/alkoholivaba|alk\.\s*vaba|non[ -]alcoholic|alcohol[ -]free/.test(text))
     return "groceries";
-  if (/toidulisand|joogitabletid/.test(text)) return "health";
   if (
-    /deodorant|dušigeel|dushigeel|šampoon|shampoo|vedelseep|\bseep\b|hambahari|hambavahepuhasti|hambapasta|h\/pasta|hügieenisid|hilgieenisid|libresse|tampoon|kondoom/.test(
+    /toidulisand|toidul\.\s*vitam|joogitabletid|antiseptiline|antigeeni kiirtest/.test(
+      text,
+    )
+  )
+    return "health";
+  if (
+    /deodorant|dušigeel|dushigeel|šampoon|shampoo|vedelseep|\bseep\b|hambahari|hambavahepuhasti|hambapasta|h\/pasta|hügieenisid|hilgieenisid|libresse|tampoon|kondoom|intiimpesugeel|losjoon/.test(
       text,
     )
   )
@@ -101,11 +123,14 @@ export function productCategory(description: string): string {
   )
     return "alcohol";
   if (
-    /pesuvah|pesupulb|nõudepes|puhast|detergent|cleaner|tualettpaber|majapidam|prügikott|ostukott|poekott|kilekott|kotitasu|paberkäter|maj\/paber|t\/paber|pesugeel|aquaphor pudel|patarei|paterei|energizer/.test(
+    /pesuvah|pesupulb|nõudepes|puhastus|puhasti|detergent|cleaner|tualettpaber|majapidam|majapid\.pab|prügikot|ostukott|poekott|kilekott|kotitasu|biolagunev kott|paberkäter|lehträtik|küpsetuspaber|toidukile|maj\/paber|t\/paber|pesugeel|aquaphor pudel|patarei|paterei|energizer/.test(
       text,
     )
   )
     return "household";
+  if (isSweetProduct(description)) return "sweets";
+  // OCR sometimes drops the caron from the receipt's chocolate label.
+  if (/sokolaad/.test(text)) return "groceries";
   if (
     /piim|milk|leib|sai\b|bread|juust|cheese|jogurt|yogurt|keefir|kohupiim|või\b|butter|muna|egg|kana|chicken|liha|meat|veis|pork|sealiha|kala|fish|lõhe|salmon|vorst|sink|ham\b|õun|apple|avokaado|banaan|banana|ananas|pineapple|coca[ -]?cola|limonaad|karastusjook|tomat|tomato|kartul|kart\.?\s*krõp|potato|porgand|carrot|kurk|cucumber|sibul|onion|küüslauk|garlic|lasanje|kaste|salat|salad|spinat|marj|maasik|mustik|puuvil|juurvil|pasta|makaron|riis|rice|jahu|flour|suhkur|sugar|sool|salt|kohv|coffee|tee\b|tea\b|mahl|juice|vesi|water|šokolaad|chocolate|küpsis|biscuit|pähkel|nuts|jäätis|jaatis|jääkuub|jaakuub|jäakuub|ice cream|helbed|cereal|tatra|kaera|puder|aedvi|õli|oil\b|ketšup|ketchup|toit|söök/.test(
       text,

@@ -81,10 +81,12 @@ export type Rule = {
 };
 export const CATEGORY_SEEDS = [
   ["groceries", "Groceries", "#447a5d"],
+  ["sweets", "Sweets", "#c781a1"],
   ["restaurants", "Restaurants", "#ce9b56"],
   ["housing", "Housing", "#7b89aa"],
   ["utilities", "Utilities", "#b6a077"],
   ["transport", "Transport", "#6388a1"],
+  ["insurance", "Insurance", "#718d9c"],
   ["health", "Health", "#bc808d"],
   ["household", "Household supplies", "#8b9c77"],
   ["children", "Children", "#d1a36f"],
