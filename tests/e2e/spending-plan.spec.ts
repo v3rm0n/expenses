@@ -191,7 +191,13 @@ test("spending plans persist, update allowance and annual goals, and work on nar
   next.setUTCMonth(next.getUTCMonth() + 1);
   const nextMonth = next.toISOString().slice(0, 7);
   await page.goto(`/goals?month=${nextMonth}&currency=CHF`);
-  await expect(page.getByLabel("Expected take-home income")).toHaveValue("");
+  await expect(page.getByLabel("Expected take-home income")).toHaveValue(
+    "2500.00",
+  );
+  await expect(page.getByLabel("Bill status 1")).toHaveValue("unpaid");
+  await expect(
+    page.getByLabel("Cash balance before pending payments"),
+  ).toHaveValue("");
   await page.getByRole("button", { name: "Copy previous month" }).click();
   await expect(page.getByLabel("Expected take-home income")).toHaveValue(
     "2500.00",

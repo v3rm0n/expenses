@@ -1,5 +1,5 @@
 import type { Contributions, MonthlyTotals } from "./spending-analysis";
-import { prorate } from "./money";
+import { parseMoney, prorate } from "./money";
 
 export type SpendingPlan = {
   income: number | null;
@@ -311,8 +311,53 @@ export function spendingOutlook(input: PlanningInputs) {
   };
 }
 
+export type AccountBalanceSnapshot = {
+  source?: string;
+  ignored?: boolean;
+  currency?: string | null;
+  balance?: {
+    balances?: Array<{
+      balance_type?: string;
+      balance_amount?: { amount?: string; currency?: string };
+    }>;
+  } | null;
+};
+
+const BALANCE_PRIORITY = ["CLBD", "ITBD", "CLAV", "ITAV"] as const;
+
+export function syncedCashBalance(
+  accounts: AccountBalanceSnapshot[],
+  currency: string,
+): number | null {
+  let total = 0;
+  let found = false;
+  for (const account of accounts) {
+    if (account.source !== "bank" || account.ignored) continue;
+    const balances = account.balance?.balances;
+    if (!Array.isArray(balances)) continue;
+    const match = BALANCE_PRIORITY.map((type) =>
+      balances.find(
+        (b) =>
+          b.balance_type === type &&
+          b.balance_amount?.currency?.toUpperCase() === currency &&
+          b.balance_amount?.amount !== undefined,
+      ),
+    ).find(Boolean);
+    if (!match?.balance_amount?.amount) continue;
+    try {
+      total += parseMoney(match.balance_amount.amount, currency);
+      found = true;
+    } catch {
+      /* Skip malformed balance payloads from external bank APIs. */
+    }
+  }
+  return found ? total : null;
+}
+
 export type FinancialOverview = PlanningInputs & {
   cashUpdatedAt: string | null;
+  cashBalanceSource?: "manual" | "bank" | null;
+  inheritedFrom?: string | null;
   saved: boolean;
   trend: MonthlyTotals[];
   comparison: { spending: number; months: number } | null;

@@ -2,7 +2,9 @@ import { z } from "zod";
 import {
   emptyPlan,
   spendingOutlook,
+  syncedCashBalance,
   monthTiming,
+  type AccountBalanceSnapshot,
   type SpendingPlan,
   type FinancialOverview,
   type PlanCategory,
@@ -90,23 +92,41 @@ export const spendingPlanSchema = z
 
 export async function loadSpendingPlan(month: string, currency: string) {
   dateWindow(month);
-  const rows = await query(
-    "SELECT key,value,updated_at FROM settings WHERE key IN ($1,$2)",
-    [
-      `spending-plan:${currency}:${month}`,
+  const currentKey = `spending-plan:${currency}:${month}`;
+  const prefix = `spending-plan:${currency}:`;
+  const [rows, previousRows] = await Promise.all([
+    query("SELECT key,value,updated_at FROM settings WHERE key IN ($1,$2)", [
+      currentKey,
       `annual-goals:${currency}:${month.slice(0, 4)}`,
-    ],
-  );
+    ]),
+    query<{ key: string; value: { plan?: Partial<SpendingPlan> } }>(
+      "SELECT key,value FROM settings WHERE key LIKE $1 AND key < $2 ORDER BY key DESC LIMIT 1",
+      [`${prefix}%`, currentKey],
+    ),
+  ]);
   const monthly = rows.find((row) => row.key.startsWith("spending-plan:"));
   const annual = rows.find((row) => row.key.startsWith("annual-goals:"));
+  const inherited = !monthly ? previousRows[0] : undefined;
+  const inheritedPlan = inherited?.value?.plan
+    ? {
+        ...inherited.value.plan,
+        cashBalance: null,
+        nextPayday: null,
+        bills: (inherited.value.plan.bills || []).map((bill) => ({
+          ...bill,
+          status: "unpaid" as const,
+        })),
+      }
+    : undefined;
   const plan: SpendingPlan = {
     ...emptyPlan(),
-    ...monthly?.value.plan,
+    ...(monthly ? monthly.value.plan : inheritedPlan),
     ...annual?.value,
   };
   return {
     plan,
     saved: Boolean(monthly),
+    inheritedFrom: inherited ? inherited.key.slice(prefix.length) : null,
     cashUpdatedAt: monthly?.value.cashUpdatedAt ?? null,
   };
 }
@@ -182,6 +202,7 @@ export async function financialOverview(
     comparisonRows,
     categoryRows,
     oneOffRows,
+    bankAccounts,
   ] = await Promise.all([
     loadSpendingPlan(month, currency),
     overview(month, currency),
@@ -221,6 +242,9 @@ export async function financialOverview(
        GROUP BY a.category_id`,
       [currency, from, to],
     ),
+    query<AccountBalanceSnapshot>(
+      "SELECT source,ignored,currency,balance FROM accounts WHERE source='bank' AND NOT ignored",
+    ),
   ]);
   const categories = categoryRows.map((row) => ({
     ...row,
@@ -228,6 +252,14 @@ export async function financialOverview(
     oneOffAmount:
       oneOffRows.find((item) => item.category_id === row.id)?.amount ?? 0,
   }));
+  const derivedCash =
+    saved.plan.cashBalance === null
+      ? syncedCashBalance(bankAccounts, currency)
+      : null;
+  const effectivePlan =
+    derivedCash !== null
+      ? { ...saved.plan, cashBalance: derivedCash }
+      : saved.plan;
   const input = {
     month,
     today,
@@ -244,6 +276,12 @@ export async function financialOverview(
   return {
     ...input,
     ...saved,
+    cashBalanceSource:
+      saved.plan.cashBalance !== null
+        ? "manual"
+        : derivedCash !== null
+          ? "bank"
+          : null,
     trend: analysis.months,
     comparison: comparisonRows.length
       ? {
@@ -259,6 +297,6 @@ export async function financialOverview(
       amount: summary.uncategorized.amount,
     },
     unallocatedCash: summary.cash.amount,
-    outlook: spendingOutlook(input),
+    outlook: spendingOutlook({ ...input, plan: effectivePlan }),
   };
 }

@@ -4,6 +4,7 @@ import {
   goalProgress,
   monthTiming,
   spendingOutlook,
+  syncedCashBalance,
   type PlanningInputs,
 } from "../../src/lib/spending-plan";
 
@@ -176,6 +177,72 @@ describe("spending outlook", () => {
     expect(result.variableSpent).toBe(20000);
     expect(result.variableRemaining).toBe(40000);
     expect(result.forecastSpending).toBe(70000);
+  });
+  it("derives booked cash balance from synced non-ignored bank accounts by currency", () => {
+    expect(syncedCashBalance([], "EUR")).toBeNull();
+    expect(
+      syncedCashBalance(
+        [
+          {
+            source: "bank",
+            ignored: false,
+            balance: {
+              balances: [
+                {
+                  balance_type: "CLAV",
+                  balance_amount: { amount: "900.00", currency: "EUR" },
+                },
+                {
+                  balance_type: "CLBD",
+                  balance_amount: { amount: "1000.50", currency: "EUR" },
+                },
+              ],
+            },
+          },
+          {
+            source: "bank",
+            ignored: false,
+            balance: {
+              balances: [
+                {
+                  balance_type: "ITBD",
+                  balance_amount: { amount: "250.00", currency: "EUR" },
+                },
+                {
+                  balance_type: "CLBD",
+                  balance_amount: { amount: "500.00", currency: "USD" },
+                },
+              ],
+            },
+          },
+          {
+            source: "bank",
+            ignored: true,
+            balance: {
+              balances: [
+                {
+                  balance_type: "CLBD",
+                  balance_amount: { amount: "9999.00", currency: "EUR" },
+                },
+              ],
+            },
+          },
+          {
+            source: "cash",
+            ignored: false,
+            balance: {
+              balances: [
+                {
+                  balance_type: "CLBD",
+                  balance_amount: { amount: "50.00", currency: "EUR" },
+                },
+              ],
+            },
+          },
+        ],
+        "EUR",
+      ),
+    ).toBe(125050);
   });
   it("does not let a paid bill without a category cancel everyday spending", () => {
     const rent = {

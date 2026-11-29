@@ -260,10 +260,11 @@ export function FinancialOverviewView({
         )}
       {!data.saved && (
         <div className="notice">
-          No plan saved for this month. Figures use received income and recorded
-          spending until you add a plan.{" "}
+          {data.inheritedFrom
+            ? `Using your ${monthLabel(data.inheritedFrom)} spending plan as a starting point (bills reset to unpaid). `
+            : "No plan saved for this month. Figures use received income and recorded spending until you add a plan. "}
           <TextLink onClick={() => ctx.navigate("/goals")}>
-            Set up this month
+            {data.inheritedFrom ? "Review & save plan" : "Set up this month"}
           </TextLink>
         </div>
       )}
@@ -496,9 +497,11 @@ export function FinancialOverviewView({
                     : `${fmt(outlook.cashBeforePayday)} left after recorded bills, pending payments, and buffer.`}
               </p>
               <small>
-                {data.cashUpdatedAt
-                  ? `Cash balance entered ${dateTime(data.cashUpdatedAt)}. `
-                  : ""}
+                {data.cashBalanceSource === "bank"
+                  ? "Using synced bank balances. "
+                  : data.cashUpdatedAt
+                    ? `Cash balance entered ${dateTime(data.cashUpdatedAt)}. `
+                    : ""}
                 This check excludes income not yet received and contributions
                 without a due date.
                 {data.plan.nextPayday &&
