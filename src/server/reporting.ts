@@ -81,7 +81,7 @@ export async function overview(month: string, currency: string, months = 1) {
     }),
   );
   const [pending] = await query(
-    `SELECT count(*)::int AS count,coalesce(sum(-amount) FILTER(WHERE amount<0),0)::bigint AS amount FROM transactions t WHERE status='PDNG' AND currency=$1 AND ${transactionVisible}`,
+    `SELECT count(*)::int AS count,coalesce(sum(-amount) FILTER(WHERE amount<0),0)::bigint AS amount FROM transactions t WHERE status='PDNG' AND currency=$1 AND ${transactionVisible} AND coalesce(t.booked_at,t.value_at,t.created_at::date) >= current_date - 30`,
     [currency],
   );
   const [cash] = await query(

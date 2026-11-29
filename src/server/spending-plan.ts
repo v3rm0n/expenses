@@ -197,8 +197,8 @@ export async function financialOverview(
       outgoing: number;
       count: number;
     }>(
-      `SELECT coalesce(sum(-amount) FILTER(WHERE kind='expense' AND amount<0),0)::bigint AS spending,coalesce(sum(-amount) FILTER(WHERE kind='investment' AND amount<0),0)::bigint AS investment,coalesce(sum(-amount) FILTER(WHERE kind='pension' AND amount<0),0)::bigint AS pension,coalesce(sum(-amount) FILTER(WHERE amount<0 AND kind NOT IN ('transfer','cash_movement')),0)::bigint AS outgoing,count(*)::int AS count FROM transactions t WHERE status='PDNG' AND currency=$1 AND ${transactionVisible}`,
-      [currency],
+      `SELECT coalesce(sum(-amount) FILTER(WHERE kind='expense' AND amount<0),0)::bigint AS spending,coalesce(sum(-amount) FILTER(WHERE kind='investment' AND amount<0),0)::bigint AS investment,coalesce(sum(-amount) FILTER(WHERE kind='pension' AND amount<0),0)::bigint AS pension,coalesce(sum(-amount) FILTER(WHERE amount<0 AND kind NOT IN ('transfer','cash_movement')),0)::bigint AS outgoing,count(*)::int AS count FROM transactions t WHERE status='PDNG' AND currency=$1 AND ${transactionVisible} AND coalesce(t.booked_at,t.value_at,t.created_at::date) >= $2::date - 30`,
+      [currency, today],
     ),
     query<{ spending: number }>(
       `SELECT coalesce(sum(-amount) FILTER(WHERE kind IN ('expense','refund')),0)::bigint AS spending FROM ledger_transactions WHERE status='BOOK' AND currency=$1 AND booked_at >= $2 AND booked_at < $3 AND extract(day FROM booked_at)<=$4 GROUP BY date_trunc('month',booked_at)`,
