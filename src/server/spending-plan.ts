@@ -11,9 +11,10 @@ import {
 } from "../lib/spending-plan";
 import { validDate } from "../lib/money";
 import { query, transaction } from "./db";
-import { dateWindow, overview, spendingAnalysis } from "./reporting";
+import { config } from "./config";
+import { contributionTotals, dateWindow, monthlyTrend } from "./reporting";
 import { AppError } from "./errors";
-import { transactionVisible } from "./account-visibility";
+import { journalVisible, transactionVisible } from "./account-visibility";
 
 const amount = z.number().int().min(0).max(1_000_000_000_000);
 const category = z
@@ -187,7 +188,7 @@ export async function financialOverview(
   currency: string,
 ): Promise<FinancialOverview> {
   const today = new Intl.DateTimeFormat("sv-SE", {
-    timeZone: "Europe/Tallinn",
+    timeZone: config.timeZone,
   }).format(new Date());
   const { from, to } = dateWindow(month);
   const timing = monthTiming(month, today);
@@ -195,8 +196,12 @@ export async function financialOverview(
   priorFrom.setUTCMonth(priorFrom.getUTCMonth() - 3);
   const [
     saved,
-    summary,
-    analysis,
+    totalsRows,
+    contributions,
+    trend,
+    allocatedCategories,
+    uncategorizedRows,
+    cashRows,
     annual,
     pendingRows,
     comparisonRows,
@@ -205,8 +210,37 @@ export async function financialOverview(
     bankAccounts,
   ] = await Promise.all([
     loadSpendingPlan(month, currency),
-    overview(month, currency),
-    spendingAnalysis(month, currency, 6),
+    query<{ gross_spending: number; refunds: number; income: number }>(
+      `SELECT
+        coalesce(sum(-amount) FILTER(WHERE kind='expense'),0)::bigint AS gross_spending,
+        coalesce(sum(amount) FILTER(WHERE kind='refund'),0)::bigint AS refunds,
+        coalesce(sum(amount) FILTER(WHERE kind='income'),0)::bigint AS income
+       FROM ledger_transactions WHERE status='BOOK' AND currency=$1 AND booked_at >= $2 AND booked_at < $3`,
+      [currency, from, to],
+    ),
+    contributionTotals(currency, from, to),
+    monthlyTrend(month, currency, 6),
+    query<{ id: string; amount: number }>(
+      `SELECT a.category_id AS id,sum(a.amount)::bigint AS amount
+       FROM ledger_allocations a JOIN ledger_transactions t ON t.id=a.transaction_id
+       WHERE t.status='BOOK' AND t.kind IN ('expense','refund') AND t.currency=$1
+         AND t.booked_at >= $2 AND t.booked_at < $3
+       GROUP BY a.category_id`,
+      [currency, from, to],
+    ),
+    query<{ amount: number; count: number }>(
+      `SELECT coalesce(sum(a.amount),0)::bigint AS amount,count(distinct t.id)::int AS count
+       FROM ledger_allocations a JOIN ledger_transactions t ON t.id=a.transaction_id
+       WHERE a.category_id='uncategorized' AND t.status='BOOK' AND t.currency=$1
+         AND t.booked_at >= $2 AND t.booked_at < $3`,
+      [currency, from, to],
+    ),
+    query<{ amount: number }>(
+      `SELECT coalesce(sum(p.amount),0)::bigint AS amount FROM journal_postings p
+       JOIN ledger_accounts a ON a.id=p.account_id JOIN journal_entries j ON j.id=p.entry_id
+       WHERE a.code='cash:'||$1 AND ${journalVisible}`,
+      [currency],
+    ),
     query<{ investment: number; pension: number }>(
       `SELECT coalesce(sum(-amount) FILTER(WHERE kind='investment'),0)::bigint AS investment,coalesce(sum(-amount) FILTER(WHERE kind='pension'),0)::bigint AS pension FROM ledger_transactions WHERE status='BOOK' AND currency=$1 AND booked_at >= $2 AND booked_at < $3`,
       [currency, `${month.slice(0, 4)}-01-01`, to],
@@ -246,9 +280,10 @@ export async function financialOverview(
       "SELECT source,ignored,currency,balance FROM accounts WHERE source='bank' AND NOT ignored",
     ),
   ]);
+  const totals = totalsRows[0];
   const categories = categoryRows.map((row) => ({
     ...row,
-    amount: summary.categories.find((item) => item.id === row.id)?.amount ?? 0,
+    amount: allocatedCategories.find((item) => item.id === row.id)?.amount ?? 0,
     oneOffAmount:
       oneOffRows.find((item) => item.category_id === row.id)?.amount ?? 0,
   }));
@@ -264,10 +299,10 @@ export async function financialOverview(
     month,
     today,
     plan: saved.plan,
-    spending: summary.spending,
-    income: summary.income,
-    investment: summary.investment,
-    pension: summary.pension,
+    spending: totals.gross_spending - totals.refunds,
+    income: totals.income,
+    investment: contributions.investment,
+    pension: contributions.pension,
     yearInvestment: annual[0].investment,
     yearPension: annual[0].pension,
     pending: pendingRows[0],
@@ -282,7 +317,7 @@ export async function financialOverview(
         : derivedCash !== null
           ? "bank"
           : null,
-    trend: analysis.months,
+    trend,
     comparison: comparisonRows.length
       ? {
           spending: Math.round(
@@ -293,10 +328,10 @@ export async function financialOverview(
         }
       : null,
     uncategorized: {
-      count: summary.uncategorized.count,
-      amount: summary.uncategorized.amount,
+      count: uncategorizedRows[0].count,
+      amount: uncategorizedRows[0].amount,
     },
-    unallocatedCash: summary.cash.amount,
+    unallocatedCash: cashRows[0].amount,
     outlook: spendingOutlook({ ...input, plan: effectivePlan }),
   };
 }

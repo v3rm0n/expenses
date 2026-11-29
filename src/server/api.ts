@@ -242,7 +242,7 @@ export async function handleApi(
       const month =
         params.get("month") ||
         new Intl.DateTimeFormat("sv-SE", {
-          timeZone: "Europe/Tallinn",
+          timeZone: config.timeZone,
           year: "numeric",
           month: "2-digit",
         }).format(new Date());
@@ -425,7 +425,7 @@ export async function handleApi(
       const month =
           params.get("month") ||
           new Intl.DateTimeFormat("sv-SE", {
-            timeZone: "Europe/Tallinn",
+            timeZone: config.timeZone,
             year: "numeric",
             month: "2-digit",
           }).format(new Date()),

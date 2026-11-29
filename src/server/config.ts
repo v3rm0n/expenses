@@ -8,6 +8,7 @@ export const config = {
   accessUrl:
     process.env.ACCESS_URL || `http://127.0.0.1:${process.env.PORT || 4317}`,
   trustProxy: process.env.TRUST_PROXY === "true",
+  timeZone: process.env.APP_TIMEZONE || "Europe/Tallinn",
   databaseUrl: process.env.DATABASE_URL || "",
   encryptionKey: process.env.ENCRYPTION_KEY || "",
   setupToken: process.env.OWNER_SETUP_TOKEN || "",
@@ -47,6 +48,11 @@ export function assertConfig() {
     throw new Error(
       "OWNER_SETUP_TOKEN and INBOUND_EMAIL_TOKEN must be different random values.",
     );
+  try {
+    new Intl.DateTimeFormat("sv-SE", { timeZone: config.timeZone });
+  } catch {
+    throw new Error("APP_TIMEZONE must be a valid IANA time zone name.");
+  }
 }
 // Rejects short tokens, the .env.example placeholders, and obviously
 // repetitive values. Generated tokens pass easily.

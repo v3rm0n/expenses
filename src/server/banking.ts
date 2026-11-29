@@ -685,7 +685,7 @@ async function syncAccount(
             .toISOString()
             .slice(0, 10),
           date_to: new Intl.DateTimeFormat("sv-SE", {
-            timeZone: "Europe/Tallinn",
+            timeZone: config.timeZone,
           }).format(new Date()),
           strategy: "default",
         }

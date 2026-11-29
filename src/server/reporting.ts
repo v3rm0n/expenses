@@ -116,7 +116,11 @@ export async function overview(month: string, currency: string, months = 1) {
     cash,
   };
 }
-async function contributionTotals(currency: string, from: string, to: string) {
+export async function contributionTotals(
+  currency: string,
+  from: string,
+  to: string,
+) {
   const contributions = await query<
     Contributions & { kind: "investment" | "pension" }
   >(
@@ -138,7 +142,11 @@ async function contributionTotals(currency: string, from: string, to: string) {
   };
 }
 
-async function monthlyTrend(month: string, currency: string, months = 6) {
+export async function monthlyTrend(
+  month: string,
+  currency: string,
+  months = 6,
+) {
   const { from, to } = periodWindow(month, months);
   return query<MonthlyTotals>(
     `WITH months AS (SELECT generate_series($2::date,$3::date-interval '1 month',interval '1 month')::date AS month)

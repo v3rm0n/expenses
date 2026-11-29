@@ -32,12 +32,24 @@ export async function api<T = unknown>(
           : JSON.stringify(body),
     cache: "no-store",
   });
-  const data = await response.json();
+  let data: Record<string, unknown> | null = null;
+  const text = await response.text();
+  if (text) {
+    try {
+      data = JSON.parse(text) as Record<string, unknown>;
+    } catch {
+      data = null;
+    }
+  }
   if (!response.ok) {
     if (response.status === 401 && !path.startsWith("auth/"))
       window.dispatchEvent(new Event("expenses:unauthorized"));
-    throw new Error(data.error || "Something went wrong. Please retry.");
+    throw new Error(
+      (typeof data?.error === "string" && data.error) ||
+        "Something went wrong. Please retry.",
+    );
   }
+  if (data === null) throw new Error("Unexpected response from the server.");
   return data as T;
 }
 export function useData<T>(path: string | null, revision = 0, poll = 0) {
