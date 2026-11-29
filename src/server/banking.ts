@@ -319,7 +319,7 @@ export async function importBankTransactions(
       status=CASE WHEN transactions.settled_by IS NOT NULL THEN transactions.status ELSE excluded.status END,
       booked_at=excluded.booked_at,value_at=excluded.value_at,merchant=excluded.merchant,description=excluded.description,
       counterparty_iban=excluded.counterparty_iban,mcc=excluded.mcc,raw=excluded.raw,updated_at=now()
-      RETURNING id,manual,(xmax=0) AS inserted,
+      RETURNING id,manual,kind AS actual_kind,(xmax=0) AS inserted,
         (SELECT previous.status FROM transactions previous WHERE previous.id=transactions.id) AS previous_status`,
       [
         accountId,
@@ -355,36 +355,30 @@ export async function importBankTransactions(
         [entry.id],
         db,
       );
-      const expected = ["expense", "refund", "investment", "pension"].includes(
-        kind,
-      )
+      const allocationAmount = [
+        "expense",
+        "refund",
+        "investment",
+        "pension",
+      ].includes(entry.actual_kind)
         ? -amount
         : 0;
-      if (existing.reduce((sum, a) => sum + a.amount, 0) !== expected) {
-        const [actual] = await query(
-          "SELECT kind FROM transactions WHERE id=$1",
-          [entry.id],
-          db,
+      const existingTotal = existing.reduce((sum, a) => sum + a.amount, 0);
+      if (
+        existing.length &&
+        allocationAmount &&
+        existingTotal !== allocationAmount &&
+        existingTotal !== 0
+      ) {
+        const shares = prorateLocal(
+          existing.map((a) => a.amount),
+          allocationAmount,
         );
-        const allocationAmount = [
-          "expense",
-          "refund",
-          "investment",
-          "pension",
-        ].includes(actual.kind)
-          ? -amount
-          : 0;
-        if (existing.length && allocationAmount) {
-          const shares = prorateLocal(
-            existing.map((a) => a.amount),
-            allocationAmount,
+        for (let i = 0; i < existing.length; i++)
+          await db.query(
+            "UPDATE allocations SET amount=$1 WHERE transaction_id=$2 AND category_id=$3",
+            [shares[i], entry.id, existing[i].category_id],
           );
-          for (let i = 0; i < existing.length; i++)
-            await db.query(
-              "UPDATE allocations SET amount=$1 WHERE transaction_id=$2 AND category_id=$3",
-              [shares[i], entry.id, existing[i].category_id],
-            );
-        }
       }
     } else await applyAllocations(entry.id, db);
     if (entry.inserted) {
