@@ -120,10 +120,17 @@ export function transactionKind(
   ownTransfer: boolean,
   bankTransactionCode?: string | null,
 ): ExpenseKind {
-  if (direction === "DBIT") {
-    const capital = contributionKind(description);
-    if (capital) return capital;
-  }
+  const capital = contributionKind(description);
+  if (direction === "DBIT" && capital) return capital;
+  if (
+    direction === "CRDT" &&
+    capital &&
+    !/\b(?:salary|palk|töötasu|payroll|wage)\b/i.test(description) &&
+    /\b(?:withdrawal|väljamakse|redemption|client money|investeerimiskonto|investment account|iii\s+(?:samba|sammas)|pensionifond|pension fund)\b/i.test(
+      description,
+    )
+  )
+    return capital;
   if (ownTransfer) return "transfer";
   const code = bankTransactionCode?.toUpperCase();
   // Card-funded wallet top-ups omit the sending account's IBAN. TOPUP also

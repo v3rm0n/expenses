@@ -3,12 +3,19 @@ import { validDate } from "../lib/money";
 import { AppError } from "./errors";
 import { transactionVisible } from "./account-visibility";
 
-export const transactionNeedsReview = `${transactionVisible} AND t.status='BOOK' AND t.kind IN ('expense','refund') AND (
-  NOT EXISTS(SELECT 1 FROM allocations a WHERE a.transaction_id=t.id)
-  OR EXISTS(SELECT 1 FROM allocations a WHERE a.transaction_id=t.id AND a.category_id='uncategorized' AND a.amount<>0)
-  OR (NOT t.receipt_not_required AND (
-    coalesce((SELECT sum(p.amount) FROM receipt_payments p WHERE p.transaction_id=t.id),0) < abs(t.amount)
-    OR EXISTS(SELECT 1 FROM receipt_payments p JOIN receipts r ON r.id=p.receipt_id WHERE p.transaction_id=t.id AND r.status NOT IN ('ready','matched'))
+export const transactionNeedsReview = `${transactionVisible} AND t.status='BOOK' AND (
+  (t.kind IN ('expense','refund') AND (
+    NOT EXISTS(SELECT 1 FROM allocations a WHERE a.transaction_id=t.id)
+    OR EXISTS(SELECT 1 FROM allocations a WHERE a.transaction_id=t.id AND a.category_id='uncategorized' AND a.amount<>0)
+    OR (NOT t.receipt_not_required AND (
+      coalesce((SELECT sum(p.amount) FROM receipt_payments p WHERE p.transaction_id=t.id),0) < abs(t.amount)
+      OR EXISTS(SELECT 1 FROM receipt_payments p JOIN receipts r ON r.id=p.receipt_id WHERE p.transaction_id=t.id AND r.status NOT IN ('ready','matched'))
+    ))
+  ))
+  OR (t.kind='income' AND NOT t.manual AND NOT EXISTS(
+    SELECT 1 FROM transactions prior
+    WHERE prior.id<>t.id AND prior.status='BOOK' AND prior.kind='income'
+      AND merchant_name(prior.merchant)=merchant_name(t.merchant)
   ))
 )`;
 

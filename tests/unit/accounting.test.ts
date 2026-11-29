@@ -163,6 +163,21 @@ describe("classification", () => {
     expect(
       transactionKind("CRDT", "Lightyear Financial Ltd Salary", false),
     ).toBe("income");
+    expect(transactionKind("CRDT", "Lightyear EU Client Money", false)).toBe(
+      "investment",
+    );
+    expect(transactionKind("CRDT", "Tuleva väljamakse", false)).toBe(
+      "investment",
+    );
+    expect(
+      transactionKind("CRDT", "Interactive Brokers withdrawal", false),
+    ).toBe("investment");
+    expect(transactionKind("CRDT", "Pensionikeskus väljamakse", false)).toBe(
+      "pension",
+    );
+    expect(transactionKind("CRDT", "SEB III samba väljamakse", false)).toBe(
+      "pension",
+    );
     expect(transactionKind("CRDT", "Pensionikeskus payment", false)).toBe(
       "income",
     );
