@@ -215,7 +215,7 @@ export async function financialOverview(
     query<{ category_id: string; amount: number }>(
       `SELECT a.category_id,sum(a.amount)::bigint AS amount
        FROM ledger_transactions t JOIN transactions original ON original.id=t.id
-       JOIN allocations a ON a.transaction_id=t.id
+       JOIN ledger_allocations a ON a.transaction_id=t.id
        WHERE t.status='BOOK' AND t.kind IN ('expense','refund') AND t.currency=$1
          AND t.booked_at >= $2 AND t.booked_at < $3 AND original.forecast_excluded
        GROUP BY a.category_id`,

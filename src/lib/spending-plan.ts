@@ -89,12 +89,14 @@ export function goalProgress(
 export function projectsDailyPace(categoryId: string): boolean {
   return [
     "groceries",
+    "sweets",
     "restaurants",
     "transport",
     "household",
     "personal_care",
     "alcohol",
     "deposits",
+    "uncategorized",
   ].includes(categoryId);
 }
 
@@ -202,7 +204,7 @@ export function spendingOutlook(input: PlanningInputs) {
       ? input.income
       : plan.income !== null
         ? Math.max(plan.income, input.income)
-        : input.income > 0 || timing.status === "past"
+        : input.income > 0
           ? input.income
           : null;
   const reservedContributions =

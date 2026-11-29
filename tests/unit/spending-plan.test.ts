@@ -155,6 +155,28 @@ describe("spending outlook", () => {
       50000,
     );
   });
+  it("projects uncategorized spending at daily pace unless marked one-off", () => {
+    const result = spendingOutlook(
+      input({
+        month: "2026-11",
+        today: "2026-11-10",
+        plan: emptyPlan(),
+        spending: 30000,
+        categories: [
+          {
+            id: "uncategorized",
+            name: "Uncategorized",
+            color: "",
+            amount: 30000,
+            oneOffAmount: 10000,
+          },
+        ],
+      }),
+    );
+    expect(result.variableSpent).toBe(20000);
+    expect(result.variableRemaining).toBe(40000);
+    expect(result.forecastSpending).toBe(70000);
+  });
   it("does not let a paid bill without a category cancel everyday spending", () => {
     const rent = {
       id: "rent",
