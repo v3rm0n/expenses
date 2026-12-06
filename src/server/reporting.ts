@@ -406,16 +406,19 @@ export async function applicationState() {
     (SELECT count(*)::int FROM transactions t WHERE ${reviewSql}) AS transactions,
     (SELECT count(*)::int FROM receipts r WHERE status IN ('review','ready') OR status='matched' AND coalesce((SELECT sum(p.amount) FROM receipt_payments p WHERE p.receipt_id=r.id),0)<abs(r.total)) AS receipts,
     (SELECT count(*)::int FROM inbound_emails WHERE status IN ('review','error')) AS emails`);
+  const alerts = await getActiveAlerts();
   return {
     owner: owner.name,
     categories,
     accounts,
     currencies: currencies.map((c) => c.currency),
     review,
+    alerts,
     appUrl: configUrl(),
   };
 }
 import { config } from "./config";
+import { getActiveAlerts } from "./alerts";
 function configUrl() {
   return config.appUrl;
 }

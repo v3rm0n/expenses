@@ -6,6 +6,9 @@ import { syncBank } from "../src/server/banking";
 import { processReceipt } from "../src/server/receipts";
 import { syncLidl } from "../src/server/lidl";
 import { processEmail } from "../src/server/email";
+import { dispatchPendingAlerts } from "../src/server/alerts";
+import { getBackupSchedule, runScheduledBackup } from "../src/server/backup";
+import { isBackupDue } from "../src/lib/alerts";
 assertConfig();
 await migrate();
 const boss = await getQueue();
@@ -32,6 +35,11 @@ await boss.work<{ emailId: string }>(
   },
 );
 await boss.work("lidl-sync", { localConcurrency: 1 }, async () => syncLidl());
+await boss.work("backup", { localConcurrency: 1 }, async () => {
+  await runScheduledBackup();
+});
+let lastAlertDispatchAt = 0;
+const ALERT_DISPATCH_INTERVAL_MS = 15 * 60 * 1000;
 async function maintenance() {
   await query(
     "INSERT INTO settings(key,value) VALUES('worker_heartbeat','true') ON CONFLICT(key) DO UPDATE SET updated_at=now()",
@@ -64,6 +72,14 @@ async function maintenance() {
       new Date(lidl.value.lastAttemptAt).valueOf() < Date.now() - 86400000)
   )
     await enqueue("lidl-sync", {}, "lidl");
+  const backupSchedule = await getBackupSchedule();
+  if (isBackupDue(backupSchedule)) await enqueue("backup", {}, "backup");
+  if (Date.now() - lastAlertDispatchAt >= ALERT_DISPATCH_INTERVAL_MS) {
+    lastAlertDispatchAt = Date.now();
+    await dispatchPendingAlerts().catch(() =>
+      console.error("Proactive alert dispatch failed."),
+    );
+  }
 }
 await boss.work("maintenance", async () => maintenance());
 await boss.schedule(

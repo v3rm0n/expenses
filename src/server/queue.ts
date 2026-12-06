@@ -19,6 +19,7 @@ export async function getQueue() {
         "receipt-parse",
         "email-parse",
         "lidl-sync",
+        "backup",
         "maintenance",
       ])
         await boss.createQueue(name, {

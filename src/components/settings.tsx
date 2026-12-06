@@ -16,7 +16,17 @@ import {
   Copy,
   Mail,
   Activity,
+  Bell,
+  HardDrive,
+  Send,
 } from "lucide-react";
+import type {
+  AlertConfigSummary,
+  BackupFrequency,
+  BackupScheduleStatus,
+  OperationalAlert,
+  WebhookFormat,
+} from "../lib/alerts";
 import {
   api,
   useData,
@@ -879,6 +889,10 @@ export function SettingsView({ context: ctx }: { context: AppContext }) {
         />
       </section>
       <div className="settings-grid">
+        <AlertsSettingsPanel context={ctx} />
+        <BackupSchedulePanel context={ctx} />
+      </div>
+      <div className="settings-grid">
         <section className="panel">
           <SectionTitle
             title="Workspace"
@@ -1576,5 +1590,426 @@ function ImportWindowForm({
         {busy ? "Saving…" : "Save start date"}
       </button>
     </form>
+  );
+}
+
+function formatBytes(bytes: number | null): string {
+  if (bytes === null || !Number.isFinite(bytes)) return "—";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function AlertsSettingsPanel({ context: ctx }: { context: AppContext }) {
+  const alertsData = useData<{
+    alerts: OperationalAlert[];
+    config: AlertConfigSummary;
+  }>("alerts", ctx.revision);
+  const cfg = alertsData.data?.config;
+
+  const [enabled, setEnabled] = useState(false);
+  const [format, setFormat] = useState<WebhookFormat>("generic");
+  const [webhookUrl, setWebhookUrl] = useState("");
+  const [token, setToken] = useState("");
+  const [consent, setConsent] = useState(true);
+  const [sync, setSync] = useState(true);
+  const [worker, setWorker] = useState(true);
+  const [budget, setBudget] = useState(true);
+  const [budgetThresholdPercent, setBudgetThresholdPercent] = useState(85);
+  const [initialized, setInitialized] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [testing, setTesting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!cfg || initialized) return;
+    setEnabled(cfg.enabled);
+    setFormat(cfg.format);
+    setConsent(cfg.categories.consent);
+    setSync(cfg.categories.sync);
+    setWorker(cfg.categories.worker);
+    setBudget(cfg.categories.budget);
+    setBudgetThresholdPercent(cfg.budgetThresholdPercent);
+    setInitialized(true);
+  }, [cfg, initialized]);
+
+  const save = async (event: FormEvent) => {
+    event.preventDefault();
+    setBusy(true);
+    setError(null);
+    try {
+      await api<AlertConfigSummary>("settings/alerts", {
+        enabled,
+        format,
+        webhookUrl: webhookUrl.trim() || undefined,
+        token: token.trim() || undefined,
+        categories: { consent, sync, worker, budget },
+        budgetThresholdPercent,
+      });
+      setWebhookUrl("");
+      setToken("");
+      ctx.refresh();
+      ctx.notify("Alert notification settings saved.");
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const sendTest = async () => {
+    setTesting(true);
+    setError(null);
+    try {
+      await api("settings/alerts/test", {});
+      ctx.refresh();
+      ctx.notify("Test alert delivered.");
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setTesting(false);
+    }
+  };
+
+  const clearToken = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      await api("settings/alerts", {
+        enabled,
+        format,
+        clearToken: true,
+        categories: { consent, sync, worker, budget },
+        budgetThresholdPercent,
+      });
+      setToken("");
+      ctx.refresh();
+      ctx.notify("Saved bearer token removed.");
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <section className="panel">
+      <SectionTitle
+        title="Proactive alerts & notifications"
+        description="Send deduplicated operational and budget alerts to a webhook or ntfy topic."
+      />
+      {alertsData.loading && !cfg ? (
+        <Loading />
+      ) : (
+        <form className="padded-form" onSubmit={save}>
+          <ErrorMessage
+            message={error || alertsData.error || cfg?.lastError || null}
+          />
+          <label className="checkbox">
+            <input
+              type="checkbox"
+              checked={enabled}
+              onChange={(e) => setEnabled(e.target.checked)}
+              disabled={busy}
+            />
+            Enable outbound webhook notifications
+          </label>
+          <div className="form-grid">
+            <label>
+              Webhook format
+              <select
+                value={format}
+                onChange={(e) => setFormat(e.target.value as WebhookFormat)}
+                disabled={busy}
+              >
+                <option value="generic">Generic JSON POST</option>
+                <option value="ntfy">ntfy topic</option>
+              </select>
+            </label>
+            <label>
+              Budget warning threshold (%)
+              <input
+                type="number"
+                min={50}
+                max={100}
+                value={budgetThresholdPercent}
+                onChange={(e) =>
+                  setBudgetThresholdPercent(Number(e.target.value))
+                }
+                disabled={busy}
+              />
+            </label>
+          </div>
+          <label>
+            Webhook URL
+            <input
+              type="url"
+              value={webhookUrl}
+              onChange={(e) => setWebhookUrl(e.target.value)}
+              placeholder={
+                cfg?.webhookMasked
+                  ? `${cfg.webhookMasked} (leave blank to keep)`
+                  : format === "ntfy"
+                    ? "https://ntfy.sh/your-topic"
+                    : "https://hooks.example.com/expenses"
+              }
+              autoComplete="off"
+              maxLength={2048}
+              disabled={busy}
+            />
+            <span className="form-help">
+              HTTPS required (HTTP allowed only for localhost). Stored encrypted
+              at rest.
+            </span>
+          </label>
+          <label>
+            Bearer token (optional)
+            <input
+              type="password"
+              value={token}
+              onChange={(e) => setToken(e.target.value)}
+              placeholder={
+                cfg?.hasToken
+                  ? "Leave blank to keep saved token"
+                  : "Optional Authorization: Bearer token"
+              }
+              autoComplete="new-password"
+              maxLength={1000}
+              disabled={busy}
+            />
+          </label>
+          <fieldset className="alert-category-fieldset">
+            <legend>Alert categories</legend>
+            <div className="alert-category-grid">
+              <label className="checkbox">
+                <input
+                  type="checkbox"
+                  checked={consent}
+                  onChange={(e) => setConsent(e.target.checked)}
+                  disabled={busy}
+                />
+                Bank consent expiry
+              </label>
+              <label className="checkbox">
+                <input
+                  type="checkbox"
+                  checked={sync}
+                  onChange={(e) => setSync(e.target.checked)}
+                  disabled={busy}
+                />
+                Sync &amp; email errors
+              </label>
+              <label className="checkbox">
+                <input
+                  type="checkbox"
+                  checked={worker}
+                  onChange={(e) => setWorker(e.target.checked)}
+                  disabled={busy}
+                />
+                Worker heartbeat
+              </label>
+              <label className="checkbox">
+                <input
+                  type="checkbox"
+                  checked={budget}
+                  onChange={(e) => setBudget(e.target.checked)}
+                  disabled={busy}
+                />
+                Monthly budget thresholds
+              </label>
+            </div>
+          </fieldset>
+          <div className="button-row">
+            <button className="button primary" disabled={busy || testing}>
+              <Bell size={15} />
+              {busy ? "Saving…" : "Save"}
+            </button>
+            <button
+              type="button"
+              className="button secondary"
+              disabled={busy || testing || !cfg?.hasWebhook}
+              onClick={sendTest}
+            >
+              <Send size={15} />
+              {testing ? "Sending…" : "Send test alert"}
+            </button>
+            {cfg?.hasToken && (
+              <button
+                type="button"
+                className="text-link"
+                disabled={busy || testing}
+                onClick={clearToken}
+              >
+                Clear token
+              </button>
+            )}
+          </div>
+          <p className="muted small">
+            Last notification sent:{" "}
+            {cfg?.lastDispatchedAt ? dateTime(cfg.lastDispatchedAt) : "Never"}
+          </p>
+        </form>
+      )}
+    </section>
+  );
+}
+
+function BackupSchedulePanel({ context: ctx }: { context: AppContext }) {
+  const backup = useData<BackupScheduleStatus>(
+    "settings/backup",
+    ctx.revision,
+    15000,
+  );
+  const data = backup.data;
+
+  const [frequency, setFrequency] = useState<BackupFrequency>("off");
+  const [retentionCount, setRetentionCount] = useState(7);
+  const [initialized, setInitialized] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [running, setRunning] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!data || initialized) return;
+    setFrequency(data.frequency);
+    setRetentionCount(data.retentionCount);
+    setInitialized(true);
+  }, [data, initialized]);
+
+  const save = async (event: FormEvent) => {
+    event.preventDefault();
+    setBusy(true);
+    setError(null);
+    try {
+      await api<BackupScheduleStatus>("settings/backup", {
+        frequency,
+        retentionCount,
+      });
+      ctx.refresh();
+      ctx.notify("Backup schedule saved.");
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const runNow = async () => {
+    setRunning(true);
+    setError(null);
+    try {
+      const result = await api<BackupScheduleStatus>("settings/backup/run", {});
+      ctx.refresh();
+      ctx.notify(
+        result.lastBackupFile
+          ? `Encrypted backup saved (${formatBytes(result.lastBackupSize)}).`
+          : "Encrypted backup completed.",
+      );
+    } catch (e) {
+      setError((e as Error).message);
+      ctx.refresh();
+    } finally {
+      setRunning(false);
+    }
+  };
+
+  return (
+    <section className="panel">
+      <SectionTitle
+        title="Scheduled backups"
+        description="Run encrypted database and receipt backups automatically and prune old archives."
+      />
+      {backup.loading && !data ? (
+        <Loading />
+      ) : (
+        <>
+          <div className="settings-facts">
+            <div>
+              <span>Last backup</span>
+              <strong>
+                {data?.lastBackupAt ? dateTime(data.lastBackupAt) : "Never"}
+              </strong>
+            </div>
+            <div>
+              <span>Status</span>
+              <Badge
+                variant={
+                  data?.lastStatus === "ok"
+                    ? "success"
+                    : data?.lastStatus === "error"
+                      ? "warning"
+                      : "neutral"
+                }
+              >
+                {data?.lastStatus === "ok"
+                  ? "Healthy"
+                  : data?.lastStatus === "error"
+                    ? "Failed"
+                    : "Not run yet"}
+              </Badge>
+            </div>
+            <div>
+              <span>Latest archive</span>
+              <code>{data?.lastBackupFile || "—"}</code>
+            </div>
+            <div>
+              <span>Archive size</span>
+              <strong>{formatBytes(data?.lastBackupSize ?? null)}</strong>
+            </div>
+          </div>
+          <form className="padded-form" onSubmit={save}>
+            <ErrorMessage
+              message={error || backup.error || data?.lastError || null}
+            />
+            <div className="form-grid">
+              <label>
+                Schedule frequency
+                <select
+                  value={frequency}
+                  onChange={(e) =>
+                    setFrequency(e.target.value as BackupFrequency)
+                  }
+                  disabled={busy || running}
+                >
+                  <option value="off">Off (manual only)</option>
+                  <option value="daily">Daily</option>
+                  <option value="weekly">Weekly</option>
+                </select>
+              </label>
+              <label>
+                Keep latest backups
+                <input
+                  type="number"
+                  min={1}
+                  max={90}
+                  value={retentionCount}
+                  onChange={(e) => setRetentionCount(Number(e.target.value))}
+                  disabled={busy || running}
+                />
+              </label>
+            </div>
+            <div className="button-row">
+              <button className="button primary" disabled={busy || running}>
+                {busy ? "Saving…" : "Save schedule"}
+              </button>
+              <button
+                type="button"
+                className="button secondary"
+                disabled={busy || running}
+                onClick={runNow}
+              >
+                <HardDrive size={15} />
+                {running ? "Running backup…" : "Run backup now"}
+              </button>
+            </div>
+            <p className="muted small">
+              Automated backups use the same AES-256-GCM format as{" "}
+              <code>npm run backup</code> and are stored in the configured
+              backups directory.
+            </p>
+          </form>
+        </>
+      )}
+    </section>
   );
 }

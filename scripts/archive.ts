@@ -1,23 +1,17 @@
-import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
+import { createDecipheriv } from "node:crypto";
 import { createReadStream, createWriteStream } from "node:fs";
-import {
-  mkdir,
-  mkdtemp,
-  readFile,
-  writeFile,
-  rm,
-  readdir,
-  copyFile,
-  open,
-  chmod,
-} from "node:fs/promises";
+import { mkdtemp, readFile, rm, open } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { pipeline } from "node:stream/promises";
 import pg from "pg";
-import { docker } from "./docker";
+import { docker } from "../src/server/docker";
+import { copyDocuments, writeBackup } from "../src/server/backup";
+
+export { writeBackup };
+
 const exec = promisify(execFile);
 const magic = Buffer.from("EXPENSES1");
 const dbArgs = (url: string) => {
@@ -29,92 +23,7 @@ const dbArgs = (url: string) => {
     decodeURIComponent(parsed.pathname.slice(1)),
   ];
 };
-async function copyDocuments(source: string, target: string) {
-  for (const folder of ["receipts", "emails"]) {
-    await mkdir(path.join(target, folder), { recursive: true, mode: 0o700 });
-    const files = await readdir(path.join(source, folder), {
-      withFileTypes: true,
-    }).catch((error) => {
-      if (error.code === "ENOENT") return [];
-      throw error;
-    });
-    for (const file of files)
-      if (file.isFile()) {
-        const destination = path.join(target, folder, file.name);
-        await copyFile(path.join(source, folder, file.name), destination);
-        await chmod(destination, 0o600);
-      }
-  }
-}
-export async function writeBackup(
-  databaseUrl: string,
-  dataDir: string,
-  key: string,
-  output: string,
-) {
-  const temporary = await mkdtemp(path.join(tmpdir(), "expenses-backup-"));
-  const partial = `${output}.partial`;
-  try {
-    // Originals are immutable and never deleted. Dump first, then copy files:
-    // any file referenced by this DB snapshot already exists in the store.
-    const dump = await docker([
-      "compose",
-      "--env-file",
-      ".env.local",
-      "exec",
-      "-T",
-      "db",
-      "pg_dump",
-      ...dbArgs(databaseUrl),
-      "--format=custom",
-      "--no-owner",
-      "--no-privileges",
-      "--exclude-schema=pgboss",
-    ]);
-    await writeFile(path.join(temporary, "database.dump"), dump, {
-      mode: 0o600,
-    });
-    await copyDocuments(dataDir, path.join(temporary, "documents"));
-    await writeFile(
-      path.join(temporary, "manifest.json"),
-      JSON.stringify({ version: 1, createdAt: new Date().toISOString() }),
-      { mode: 0o600 },
-    );
-    await exec("tar", [
-      "-czf",
-      path.join(temporary, "archive.tar.gz"),
-      "-C",
-      temporary,
-      "manifest.json",
-      "database.dump",
-      "documents",
-    ]);
-    await mkdir(path.dirname(path.resolve(output)), {
-      recursive: true,
-      mode: 0o700,
-    });
-    const iv = randomBytes(12),
-      cipher = createCipheriv("aes-256-gcm", Buffer.from(key, "hex"), iv);
-    await writeFile(partial, Buffer.concat([magic, iv]), { mode: 0o600 });
-    await pipeline(
-      createReadStream(path.join(temporary, "archive.tar.gz")),
-      cipher,
-      createWriteStream(partial, { flags: "a", mode: 0o600 }),
-    );
-    const handle = await open(partial, "a");
-    try {
-      await handle.write(cipher.getAuthTag());
-      await handle.sync();
-    } finally {
-      await handle.close();
-    }
-    const { rename } = await import("node:fs/promises");
-    await rename(partial, output);
-  } finally {
-    await rm(temporary, { recursive: true, force: true });
-    await rm(partial, { force: true });
-  }
-}
+
 export async function restoreBackup(
   databaseUrl: string,
   dataDir: string,

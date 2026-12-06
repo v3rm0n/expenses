@@ -21,6 +21,9 @@ export const config = {
   dataDir: path.resolve(
     /* turbopackIgnore: true */ process.env.DATA_DIR || ".data",
   ),
+  backupDir: path.resolve(
+    /* turbopackIgnore: true */ process.env.BACKUP_DIR || "backups",
+  ),
 };
 export function assertConfig() {
   for (const value of [config.appUrl, config.accessUrl]) {
