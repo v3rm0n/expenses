@@ -45,7 +45,12 @@ import {
   type Receipt,
   type ReceiptDetail,
 } from "./ui";
-import { decimalMoney, formatMoney, parseMoney } from "../lib/money";
+import { decimalMoney, formatMoney, parseMoney, validDate } from "../lib/money";
+import {
+  ProductInsightsPanel,
+  RETAILER_OPTIONS,
+  retailerLabel,
+} from "./product-insights";
 
 export function TransactionsView({ context: ctx }: { context: AppContext }) {
   const searchParams = useSearchParams();
@@ -220,7 +225,7 @@ export function TransactionsView({ context: ctx }: { context: AppContext }) {
             <Search size={17} />
             <input
               aria-label="Search transactions"
-              placeholder="Search merchant or description…"
+              placeholder="Search merchant, description, or product…"
               value={search}
               onChange={(e) => setFilter("search", e.target.value)}
             />
@@ -1303,24 +1308,62 @@ export function TransactionDetailView({
     </div>
   );
 }
+const RECEIPT_STATUS_OPTIONS: Array<[string, string]> = [
+  ["review", "Needs review"],
+  ["ready", "Ready to link"],
+  ["matched", "Linked"],
+  ["processing", "Processing"],
+  ["error", "Error"],
+];
+
+function isValidIsoDate(value: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  try {
+    validDate(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function ReceiptsView({ context: ctx }: { context: AppContext }) {
   const searchParams = useSearchParams();
   const requestedReturn = searchParams.get("returnTo") || "";
   const reviewReturn = /^\/review(?:\?|$)/.test(requestedReturn)
     ? requestedReturn
     : null;
+  const tab = searchParams.get("tab") === "products" ? "products" : "receipts";
   const filter = searchParams.get("retailer") || "",
+    status = searchParams.get("status") || "",
+    from = searchParams.get("from") || "",
+    to = searchParams.get("to") || "",
+    search = searchParams.get("search") || "",
+    reviewOnly = searchParams.get("review") === "true",
     page = Math.max(1, Math.floor(Number(searchParams.get("page")) || 1));
+  const [filtersOpen, setFiltersOpen] = useState(false);
+  const [fromDraft, setFromDraft] = useState(from);
+  const [toDraft, setToDraft] = useState(to);
+  useEffect(() => setFromDraft(from), [from]);
+  useEffect(() => setToDraft(to), [to]);
+
+  const setReceiptFilter = (key: string, value: string) =>
+    updateQuery({ [key]: value }, true);
+
   const params = new URLSearchParams({
     page: String(page),
     ...(filter ? { retailer: filter } : {}),
+    ...(status ? { status } : {}),
+    ...(from ? { from } : {}),
+    ...(to ? { to } : {}),
+    ...(search ? { search } : {}),
+    ...(reviewOnly ? { review: "true" } : {}),
   });
   const { data, error, loading } = useData<{
     rows: Receipt[];
     count: number;
     page: number;
     limit: number;
-  }>(`receipts?${params}`, ctx.revision, 5000);
+  }>(tab === "receipts" ? `receipts?${params}` : null, ctx.revision, 5000);
   const [files, setFiles] = useState<File[]>([]),
     [retailer, setRetailer] = useState("unknown"),
     [busy, setBusy] = useState(false),
@@ -1359,6 +1402,34 @@ export function ReceiptsView({ context: ctx }: { context: AppContext }) {
     }
   };
   const receipts = data?.rows || [];
+  const activeFilters = [
+    {
+      key: "retailer",
+      value: filter,
+      label: retailerLabel(filter),
+    },
+    {
+      key: "status",
+      value: status,
+      label:
+        RECEIPT_STATUS_OPTIONS.find(([value]) => value === status)?.[1] ||
+        status,
+    },
+    { key: "from", value: from, label: shortDate(from) },
+    { key: "to", value: to, label: shortDate(to) },
+    { key: "review", value: reviewOnly ? "true" : "", label: "Needs review" },
+  ].filter((item) => item.value);
+  const clearFilters = () =>
+    updateQuery(
+      {
+        retailer: "",
+        status: "",
+        from: "",
+        to: "",
+        review: "",
+      },
+      true,
+    );
   return (
     <div className="view-stack">
       <ReceiptCoverage context={ctx} />
@@ -1368,150 +1439,316 @@ export function ReceiptsView({ context: ctx }: { context: AppContext }) {
           Back to review
         </TextLink>
       )}
-      <section
-        className="upload-panel"
-        onDragOver={(e) => e.preventDefault()}
-        onDrop={(e) => {
-          e.preventDefault();
-          if (!busy) setFiles(Array.from(e.dataTransfer.files));
-        }}
-      >
-        <div className="upload-icon">
-          <Upload size={26} strokeWidth={1.5} />
-        </div>
-        <div>
-          <h2>Import receipts</h2>
-          <p>
-            Drop your receipts here or choose files. PDF, PNG, JPEG, CSV, TXT,
-            forwarded EML emails, and Amazon invoice packs.
-          </p>
-          <small>
-            Up to 20 files · 15 MB per receipt · 20 MB per email · 70 MB per
-            Amazon pack
-          </small>
-        </div>
-        <div className="upload-actions">
-          <input
-            ref={input}
-            type="file"
-            multiple
-            accept=".pdf,.png,.jpg,.jpeg,.csv,.txt,.eml,.amazon.json"
-            className="visually-hidden"
-            aria-label="Receipt files"
-            onChange={(e) => setFiles(Array.from(e.target.files || []))}
-          />
+      <div className="action-row receipt-view-tabs">
+        <div className="tabs" role="tablist" aria-label="Receipt views">
           <button
-            className="button secondary"
-            disabled={busy}
-            onClick={() => input.current?.click()}
-          >
-            Choose files
-          </button>
-          <select
-            aria-label="Receipt retailer"
-            value={retailer}
-            onChange={(e) => setRetailer(e.target.value)}
-          >
-            <option value="unknown">Detect retailer</option>
-            <option value="rimi">Rimi</option>
-            <option value="partnerkaart">Partnerkaart</option>
-            <option value="coop">Coop</option>
-            <option value="maxima">Maxima</option>
-            <option value="lidl">Lidl</option>
-            <option value="wolt">Wolt</option>
-            <option value="amazon">Amazon.de</option>
-          </select>
-        </div>
-      </section>
-      {files.length > 0 && (
-        <div className="selected-files">
-          <div>
-            <strong>{files.length} files selected</strong>
-            <span>{files.map((f) => f.name).join(", ")}</span>
-          </div>
-          <button className="button primary" disabled={busy} onClick={upload}>
-            {busy ? "Uploading…" : "Import receipts"}
-            <Upload size={16} />
-          </button>
-        </div>
-      )}
-      <ErrorMessage message={uploadError || error} />
-      <section className="panel">
-        <SectionTitle
-          title="Imported receipts"
-          action={
-            <select
-              aria-label="Filter retailer"
-              value={filter}
-              onChange={(e) => updateQuery({ retailer: e.target.value }, true)}
-            >
-              <option value="">All retailers</option>
-              <option value="rimi">Rimi</option>
-              <option value="partnerkaart">Partnerkaart</option>
-              <option value="coop">Coop</option>
-              <option value="maxima">Maxima</option>
-              <option value="lidl">Lidl</option>
-              <option value="wolt">Wolt</option>
-              <option value="amazon">Amazon.de</option>
-              <option value="unknown">Other</option>
-            </select>
-          }
-        />
-        {!data && loading ? (
-          <Loading />
-        ) : receipts.length ? (
-          <ReceiptTable
-            receipts={receipts}
-            context={ctx}
-            returnTo={reviewReturn || `/receipts?${searchParams}`}
-            transactionId={
-              reviewReturn
-                ? searchParams.get("transaction") || undefined
-                : undefined
+            role="tab"
+            aria-selected={tab === "receipts"}
+            className={tab === "receipts" ? "selected" : ""}
+            onClick={() =>
+              updateQuery(
+                { tab: "", category: "", sort: "", months: "", product: "" },
+                true,
+              )
             }
-          />
-        ) : (
-          <Empty
-            title="No matching receipts"
-            text="Import receipt files or select another retailer."
-          />
-        )}
-        {data && (
-          <div className="pagination">
-            <span>
-              {data.count
-                ? `${(data.page - 1) * data.limit + 1}–${Math.min(data.page * data.limit, data.count)} of ${data.count}`
-                : "0 receipts"}
-            </span>
+          >
+            Receipts
+          </button>
+          <button
+            role="tab"
+            aria-selected={tab === "products"}
+            className={tab === "products" ? "selected" : ""}
+            onClick={() =>
+              updateQuery(
+                { tab: "products", status: "", from: "", to: "", review: "" },
+                true,
+              )
+            }
+          >
+            Product insights
+          </button>
+        </div>
+      </div>
+      {tab === "products" ? (
+        <ProductInsightsPanel context={ctx} />
+      ) : (
+        <>
+          <section
+            className="upload-panel"
+            onDragOver={(e) => e.preventDefault()}
+            onDrop={(e) => {
+              e.preventDefault();
+              if (!busy) setFiles(Array.from(e.dataTransfer.files));
+            }}
+          >
+            <div className="upload-icon">
+              <Upload size={26} strokeWidth={1.5} />
+            </div>
             <div>
+              <h2>Import receipts</h2>
+              <p>
+                Drop your receipts here or choose files. PDF, PNG, JPEG, CSV,
+                TXT, forwarded EML emails, and Amazon invoice packs.
+              </p>
+              <small>
+                Up to 20 files · 15 MB per receipt · 20 MB per email · 70 MB per
+                Amazon pack
+              </small>
+            </div>
+            <div className="upload-actions">
+              <input
+                ref={input}
+                type="file"
+                multiple
+                accept=".pdf,.png,.jpg,.jpeg,.csv,.txt,.eml,.amazon.json"
+                className="visually-hidden"
+                aria-label="Receipt files"
+                onChange={(e) => setFiles(Array.from(e.target.files || []))}
+              />
               <button
-                className="icon-button"
-                aria-label="Previous page"
-                disabled={data.page === 1}
-                onClick={() => updateQuery({ page: String(data.page - 1) })}
+                className="button secondary"
+                disabled={busy}
+                onClick={() => input.current?.click()}
               >
-                <ChevronLeft size={18} />
+                Choose files
               </button>
-              <span>Page {data.page}</span>
-              <button
-                className="icon-button"
-                aria-label="Next page"
-                disabled={data.page * data.limit >= data.count}
-                onClick={() => updateQuery({ page: String(data.page + 1) })}
+              <select
+                aria-label="Receipt retailer"
+                value={retailer}
+                onChange={(e) => setRetailer(e.target.value)}
               >
-                <ChevronRight size={18} />
+                <option value="unknown">Detect retailer</option>
+                <option value="rimi">Rimi</option>
+                <option value="partnerkaart">Partnerkaart</option>
+                <option value="coop">Coop</option>
+                <option value="maxima">Maxima</option>
+                <option value="lidl">Lidl</option>
+                <option value="wolt">Wolt</option>
+                <option value="amazon">Amazon.de</option>
+              </select>
+            </div>
+          </section>
+          {files.length > 0 && (
+            <div className="selected-files">
+              <div>
+                <strong>{files.length} files selected</strong>
+                <span>{files.map((f) => f.name).join(", ")}</span>
+              </div>
+              <button
+                className="button primary"
+                disabled={busy}
+                onClick={upload}
+              >
+                {busy ? "Uploading…" : "Import receipts"}
+                <Upload size={16} />
               </button>
             </div>
+          )}
+          <ErrorMessage message={uploadError || error} />
+          <section className="panel">
+            <SectionTitle title="Imported receipts" />
+            <div className="transaction-search">
+              <label className="search-field">
+                <Search size={17} />
+                <input
+                  aria-label="Search receipts"
+                  placeholder="Search merchant, product, or receipt…"
+                  value={search}
+                  onChange={(e) => setReceiptFilter("search", e.target.value)}
+                />
+              </label>
+              <button
+                className={`button secondary mobile-filter-toggle ${activeFilters.length ? "has-filters" : ""}`}
+                aria-expanded={filtersOpen}
+                aria-controls="receipt-filters"
+                onClick={() => setFiltersOpen((value) => !value)}
+              >
+                <SlidersHorizontal size={18} /> Filters
+                {activeFilters.length > 0 && (
+                  <span className="filter-count">{activeFilters.length}</span>
+                )}
+              </button>
+            </div>
+            <div
+              id="receipt-filters"
+              className={`transaction-filter-fields ${filtersOpen ? "open" : ""}`}
+            >
+              <div className="filters">
+                <label className="transaction-filter-label">
+                  <span>Retailer</span>
+                  <select
+                    aria-label="Filter retailer"
+                    value={filter}
+                    onChange={(e) =>
+                      setReceiptFilter("retailer", e.target.value)
+                    }
+                  >
+                    <option value="">All retailers</option>
+                    {RETAILER_OPTIONS.map(([value, label]) => (
+                      <option key={value} value={value}>
+                        {label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="transaction-filter-label">
+                  <span>Status</span>
+                  <select
+                    aria-label="Filter receipt status"
+                    value={status}
+                    onChange={(e) => setReceiptFilter("status", e.target.value)}
+                  >
+                    <option value="">All statuses</option>
+                    {RECEIPT_STATUS_OPTIONS.map(([value, label]) => (
+                      <option key={value} value={value}>
+                        {label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="transaction-filter-label">
+                  <span>From date</span>
+                  <ISODateInput
+                    aria-label="Purchase date from"
+                    value={fromDraft}
+                    max={to || undefined}
+                    onChange={(e) => {
+                      const next = e.target.value;
+                      setFromDraft(next);
+                      if (!next || isValidIsoDate(next))
+                        setReceiptFilter("from", next);
+                    }}
+                  />
+                </label>
+                <label className="transaction-filter-label">
+                  <span>To date</span>
+                  <ISODateInput
+                    aria-label="Purchase date to"
+                    value={toDraft}
+                    min={from || undefined}
+                    onChange={(e) => {
+                      const next = e.target.value;
+                      setToDraft(next);
+                      if (!next || isValidIsoDate(next))
+                        setReceiptFilter("to", next);
+                    }}
+                  />
+                </label>
+                <label className="checkbox receipt-review-toggle">
+                  <input
+                    type="checkbox"
+                    checked={reviewOnly}
+                    onChange={(e) =>
+                      setReceiptFilter("review", e.target.checked ? "true" : "")
+                    }
+                  />
+                  Needs review
+                </label>
+              </div>
+              <div className="mobile-filter-footer">
+                <button
+                  className="text-link"
+                  disabled={!activeFilters.length}
+                  onClick={clearFilters}
+                >
+                  Clear filters
+                </button>
+                <button
+                  className="button primary"
+                  onClick={() => setFiltersOpen(false)}
+                >
+                  Show results
+                </button>
+              </div>
+            </div>
+            {activeFilters.length > 0 && (
+              <div
+                className="active-transaction-filters"
+                aria-label="Active receipt filters"
+              >
+                {activeFilters.map((item) => (
+                  <button
+                    key={item.key}
+                    aria-label={`Remove ${item.key} filter`}
+                    onClick={() => setReceiptFilter(item.key, "")}
+                  >
+                    <span>
+                      {
+                        (
+                          {
+                            retailer: "Retailer",
+                            status: "Status",
+                            from: "From",
+                            to: "To",
+                            review: "Filter",
+                          } as Record<string, string>
+                        )[item.key]
+                      }
+                      : {item.label}
+                    </span>
+                    <X size={14} />
+                  </button>
+                ))}
+                <button onClick={clearFilters}>Clear all</button>
+              </div>
+            )}
+            {!data && loading ? (
+              <Loading />
+            ) : receipts.length ? (
+              <ReceiptTable
+                receipts={receipts}
+                context={ctx}
+                returnTo={reviewReturn || `/receipts?${searchParams}`}
+                transactionId={
+                  reviewReturn
+                    ? searchParams.get("transaction") || undefined
+                    : undefined
+                }
+              />
+            ) : (
+              <Empty
+                title="No matching receipts"
+                text="Import receipt files or adjust your search and filter criteria."
+              />
+            )}
+            {data && (
+              <div className="pagination">
+                <span>
+                  {data.count
+                    ? `${(data.page - 1) * data.limit + 1}–${Math.min(data.page * data.limit, data.count)} of ${data.count}`
+                    : "0 receipts"}
+                </span>
+                <div>
+                  <button
+                    className="icon-button"
+                    aria-label="Previous page"
+                    disabled={data.page === 1}
+                    onClick={() => updateQuery({ page: String(data.page - 1) })}
+                  >
+                    <ChevronLeft size={18} />
+                  </button>
+                  <span>Page {data.page}</span>
+                  <button
+                    className="icon-button"
+                    aria-label="Next page"
+                    disabled={data.page * data.limit >= data.count}
+                    onClick={() => updateQuery({ page: String(data.page + 1) })}
+                  >
+                    <ChevronRight size={18} />
+                  </button>
+                </div>
+              </div>
+            )}
+          </section>
+          <div className="notice subtle">
+            <ReceiptText size={18} />
+            <span>
+              Linked receipts do not add to spending. Record a cash payment to
+              count an unlinked receipt as an expense.
+            </span>
           </div>
-        )}
-      </section>
-      <div className="notice subtle">
-        <ReceiptText size={18} />
-        <span>
-          Linked receipts do not add to spending. Record a cash payment to count
-          an unlinked receipt as an expense.
-        </span>
-      </div>
+        </>
+      )}
     </div>
   );
 }
@@ -1558,6 +1795,17 @@ function ReceiptTable({
                   <span>
                     <strong>{receipt.merchant || receipt.filename}</strong>
                     <small>{receipt.filename}</small>
+                    {receipt.matched_items &&
+                      receipt.matched_items.length > 0 && (
+                        <span className="receipt-matched-items">
+                          {receipt.matched_items.map((item, idx) => (
+                            <span key={idx} className="badge neutral">
+                              {item.description} ·{" "}
+                              {formatMoney(item.amount, receipt.currency)}
+                            </span>
+                          ))}
+                        </span>
+                      )}
                   </span>
                 </button>
               </td>
@@ -1595,13 +1843,15 @@ function ReceiptStatus({ receipt }: { receipt: Receipt }) {
         ? "Ready to link"
         : receipt.status === "review"
           ? "Needs review"
-          : "Processing";
+          : receipt.status === "error"
+            ? "Error"
+            : "Processing";
   return (
     <Badge
       variant={
         label === "Linked"
           ? "success"
-          : ["Needs review", "Partially linked"].includes(label)
+          : ["Needs review", "Partially linked", "Error"].includes(label)
             ? "warning"
             : "neutral"
       }
