@@ -1,5 +1,17 @@
 import type { Contributions, MonthlyTotals } from "./spending-analysis";
 import { parseMoney, prorate } from "./money";
+import type { BillMatchResult } from "./recurring";
+
+export type SpendingPlanBill = {
+  id: string;
+  name: string;
+  amount: number;
+  dueDay: number;
+  status: "unpaid" | "pending" | "paid";
+  categoryId: string | null;
+  matchMerchant?: string | null;
+  matchPattern?: string | null;
+};
 
 export type SpendingPlan = {
   income: number | null;
@@ -12,14 +24,7 @@ export type SpendingPlan = {
   cashBalance: number | null;
   nextPayday: string | null;
   budgets: { categoryId: string; amount: number; flexible: boolean }[];
-  bills: {
-    id: string;
-    name: string;
-    amount: number;
-    dueDay: number;
-    status: "unpaid" | "pending" | "paid";
-    categoryId: string | null;
-  }[];
+  bills: SpendingPlanBill[];
 };
 
 export const emptyPlan = (): SpendingPlan => ({
@@ -359,6 +364,7 @@ export type FinancialOverview = PlanningInputs & {
   cashBalanceSource?: "manual" | "bank" | null;
   inheritedFrom?: string | null;
   saved: boolean;
+  billMatches: BillMatchResult[];
   trend: MonthlyTotals[];
   comparison: { spending: number; months: number } | null;
   uncategorized: { count: number; amount: number };

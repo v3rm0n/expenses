@@ -189,6 +189,20 @@ export function FinancialOverviewView({
     ...data.trend.map((point) => Math.abs(point.income - point.spending)),
   );
   const forecastActive = current && outlook.elapsed >= 3;
+  const billMatchById = new Map(
+    (data.billMatches ?? []).map((item) => [item.billId, item]),
+  );
+  const autoMatchedPendingBills = !past
+    ? data.plan.bills.flatMap((bill) => {
+        const match = billMatchById.get(bill.id);
+        return match?.autoMatched && match.effectiveStatus === "pending"
+          ? [{ bill, match }]
+          : [];
+      })
+    : [];
+  const autoMatchedPaidCount = (data.billMatches ?? []).filter(
+    (item) => item.autoMatched && item.effectiveStatus === "paid",
+  ).length;
   return (
     <div className="view-stack financial-overview">
       <ErrorMessage message={error} />
@@ -446,7 +460,7 @@ export function FinancialOverviewView({
         <section className="panel">
           <SectionTitle
             title={past ? "Recorded commitments" : "Upcoming commitments"}
-            description="Mark bills paid in your plan once their payments are booked, so they are counted once."
+            description="Bills with a match rule update automatically from booked or pending payments so they are counted once."
             action={
               <TextLink onClick={() => ctx.navigate("/goals")}>
                 Manage bills
@@ -468,6 +482,39 @@ export function FinancialOverviewView({
                 <strong>{fmt(bill.amount)}</strong>
               </div>
             ))}
+            {autoMatchedPendingBills.map(({ bill, match }) => (
+              <div key={bill.id} className="commitment-auto-pending">
+                <div>
+                  <span className="commitment-title">
+                    <strong>{bill.name}</strong>
+                    <Badge variant="warning">Pending · auto-matched</Badge>
+                  </span>
+                  <small>
+                    {match.matchedDate
+                      ? shortDate(match.matchedDate)
+                      : "Pending payment"}{" "}
+                    · included in pending spending
+                    {match.transactionId && (
+                      <>
+                        {" · "}
+                        <button
+                          type="button"
+                          className="inline-link"
+                          onClick={() =>
+                            ctx.navigate(
+                              `/transactions/${match.transactionId}?returnTo=/`,
+                            )
+                          }
+                        >
+                          View payment
+                        </button>
+                      </>
+                    )}
+                  </small>
+                </div>
+                <strong>{fmt(match.matchedAmount ?? bill.amount)}</strong>
+              </div>
+            ))}
             {!past && outlook.investment.remaining > 0 && (
               <div>
                 <div>
@@ -487,16 +534,26 @@ export function FinancialOverviewView({
               </div>
             )}
             {!outlook.unpaidBills.length &&
+              !autoMatchedPendingBills.length &&
               (past ||
                 outlook.investment.remaining + outlook.pension.remaining ===
                   0) && (
                 <p className="planning-empty">
                   {past
                     ? "See your plan for this month’s bill checklist."
-                    : "No unpaid commitments recorded. Add bills to make your allowance more complete."}
+                    : autoMatchedPaidCount > 0
+                      ? "All recorded bills for this month have been matched to payments."
+                      : "No unpaid commitments recorded. Add bills to make your allowance more complete."}
                 </p>
               )}
           </div>
+          {autoMatchedPaidCount > 0 && (
+            <p className="planning-footer muted">
+              {autoMatchedPaidCount}{" "}
+              {autoMatchedPaidCount === 1 ? "bill" : "bills"} auto-matched as
+              paid this month.
+            </p>
+          )}
           {current && (
             <div
               className={`cash-check ${outlook.cashBeforePayday !== null && outlook.cashBeforePayday < 0 ? "planning-warning" : ""}`}

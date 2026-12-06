@@ -482,6 +482,16 @@
   gap: 10px;
 }
 
+.bill-edit-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--surface-subtle);
+}
+
 .bill-edit-row {
   display: grid;
   grid-template-columns:
@@ -489,6 +499,114 @@
     minmax(125px, 1fr) 32px;
   align-items: end;
   gap: 10px;
+}
+
+.bill-match-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--line);
+}
+
+.bill-match-status {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.inline-link {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  color: var(--green);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.inline-link:hover {
+  text-decoration: underline;
+}
+
+.commitment-title {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+/* Recurring charges & subscriptions panel */
+.recurring-list {
+  padding: 0 20px 14px;
+}
+
+.recurring-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.recurring-row:last-child {
+  border-bottom: 0;
+}
+
+.recurring-info {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.recurring-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 13px;
+}
+
+.recurring-meta {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.recurring-actions {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-shrink: 0;
+}
+
+.recurring-amount {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.recurring-amount strong {
+  font-size: 14px;
+  color: var(--ink);
+}
+
+.recurring-buttons {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.recurring-dismissed-section {
+  padding: 12px 20px 16px;
+  border-top: 1px solid var(--line);
+}
+
+.recurring-list.is-dismissed {
+  padding: 8px 0 0;
+  opacity: 0.85;
 }
 
 .spending-plan-form .plan-checkbox,
@@ -533,10 +651,6 @@
 @media (max-width: 1200px) {
   .bill-edit-row {
     grid-template-columns: minmax(120px, 1fr) minmax(90px, 1fr) 72px;
-    padding: 14px;
-    border: 1px solid var(--line);
-    border-radius: var(--radius-md);
-    background: var(--surface-subtle);
   }
 }
 
@@ -597,6 +711,28 @@
   }
   .bill-edit-row {
     grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  }
+  .bill-match-row {
+    grid-template-columns: 1fr;
+  }
+  .recurring-list {
+    padding: 0 16px 12px;
+  }
+  .recurring-row {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 10px;
+  }
+  .recurring-actions {
+    width: 100%;
+    justify-content: space-between;
+    flex-wrap: wrap;
+  }
+  .recurring-amount {
+    text-align: left;
+  }
+  .recurring-dismissed-section {
+    padding: 12px 16px 16px;
   }
   .surplus-trend {
     padding: 0 16px 14px;

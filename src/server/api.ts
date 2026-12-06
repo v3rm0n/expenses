@@ -113,6 +113,7 @@ import {
   loadSpendingPlan,
   saveSpendingPlan,
 } from "./spending-plan";
+import { recurringCharges, setRecurringDismissed } from "./recurring";
 
 const identifier = z.string().regex(/^[\w-]{1,100}$/);
 const uuid = (value: string) => z.uuid().parse(value);
@@ -266,6 +267,28 @@ export async function handleApi(
       return json(
         await saveSpendingPlan(input.month, input.currency, input.plan),
       );
+    }
+    if (route === "recurring" && method === "GET") {
+      const month =
+        params.get("month") ||
+        new Intl.DateTimeFormat("sv-SE", {
+          timeZone: config.timeZone,
+          year: "numeric",
+          month: "2-digit",
+        }).format(new Date());
+      const currency = currencyInput.parse(params.get("currency") || "EUR");
+      return json(await recurringCharges(currency, month));
+    }
+    if (route === "recurring/dismiss" && method === "POST") {
+      const input = z
+        .object({
+          key: z.string().trim().min(1).max(200),
+          dismissed: z.boolean(),
+        })
+        .strict()
+        .parse(await request.json());
+      const result = await setRecurringDismissed(input.key, input.dismissed);
+      return json({ ok: true, ...result });
     }
     if (route === "accounting/accounts" && method === "POST") {
       const input = z
