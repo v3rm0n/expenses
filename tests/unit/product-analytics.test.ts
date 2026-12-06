@@ -319,8 +319,8 @@ describe("productAnalyticsFilters SQL builder", () => {
     ).toThrow("Choose a valid product sort order.");
     expect(() =>
       productAnalyticsFilters(
-        new URLSearchParams({ month: "2026-06", months: "13" }),
+        new URLSearchParams({ month: "2026-06", months: "25" }),
       ),
-    ).toThrow("Choose a period from 1 to 12 months.");
+    ).toThrow("Choose a period from 1 to 24 months.");
   });
 });

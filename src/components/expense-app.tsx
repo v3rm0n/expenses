@@ -4,13 +4,19 @@ import { ISODateInput } from "./iso-date-input";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import {
+  AlertOctagon,
+  AlertTriangle,
   ArrowLeftRight,
+  ArrowRight,
   ArrowUpRight,
   BookOpen,
   CheckCheck,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ChevronUp,
   CircleHelp,
+  Info,
   Landmark,
   LayoutDashboard,
   ListChecks,
@@ -24,6 +30,7 @@ import {
   WalletCards,
   X,
 } from "lucide-react";
+import type { OperationalAlert } from "../lib/alerts";
 import {
   api,
   updateQuery,
@@ -347,6 +354,10 @@ export default function ExpenseApp() {
       </aside>
       <div className="main-wrap" inert={mobile}>
         <main>
+          <OperationalAlertBanner
+            alerts={state.data.alerts || []}
+            navigate={navigate}
+          />
           <div className="page-heading">
             <div className="page-title">
               <button
@@ -571,6 +582,131 @@ export default function ExpenseApp() {
     </div>
   );
 }
+function OperationalAlertBanner({
+  alerts,
+  navigate,
+}: {
+  alerts: OperationalAlert[];
+  navigate: (path: string) => void;
+}) {
+  const [dismissed, setDismissed] = useState<string[]>([]);
+  const [expanded, setExpanded] = useState(false);
+
+  const visible = alerts.filter(
+    (alert) => alert.severity === "critical" || !dismissed.includes(alert.id),
+  );
+  if (visible.length === 0) return null;
+
+  const top = visible[0];
+  const restCount = visible.length - 1;
+  const severityClass =
+    top.severity === "critical"
+      ? "critical"
+      : top.severity === "warning"
+        ? "warning"
+        : "info";
+
+  const dismiss = (id: string) => {
+    setDismissed((prev) => (prev.includes(id) ? prev : [...prev, id]));
+  };
+
+  const renderIcon = (severity: OperationalAlert["severity"], size = 16) =>
+    severity === "critical" ? (
+      <AlertOctagon size={size} />
+    ) : severity === "warning" ? (
+      <AlertTriangle size={size} />
+    ) : (
+      <Info size={size} />
+    );
+
+  return (
+    <section
+      className={`alert-banner ${severityClass}`}
+      role={top.severity === "critical" ? "alert" : "status"}
+      aria-label="Operational alerts"
+    >
+      <div className="alert-banner-main">
+        <span className="alert-banner-icon" aria-hidden="true">
+          {renderIcon(top.severity, 16)}
+        </span>
+        <div className="alert-banner-copy">
+          <strong>{top.title}</strong>
+          <span>{top.detail}</span>
+        </div>
+        <div className="alert-banner-actions">
+          <button
+            type="button"
+            className="alert-banner-link"
+            onClick={() => navigate(top.href)}
+          >
+            Open
+            <ArrowRight size={14} />
+          </button>
+          {restCount > 0 && (
+            <button
+              type="button"
+              className="alert-banner-toggle"
+              aria-expanded={expanded}
+              onClick={() => setExpanded((value) => !value)}
+            >
+              +{restCount} more
+              {expanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+            </button>
+          )}
+          {top.severity !== "critical" && (
+            <button
+              type="button"
+              className="alert-banner-dismiss"
+              aria-label={`Dismiss ${top.title}`}
+              onClick={() => dismiss(top.id)}
+            >
+              <X size={14} />
+            </button>
+          )}
+        </div>
+      </div>
+      {expanded && restCount > 0 && (
+        <ul className="alert-banner-list">
+          {visible.slice(1).map((alert) => (
+            <li
+              key={alert.id}
+              className={`alert-banner-item ${alert.severity}`}
+            >
+              <span className="alert-banner-icon" aria-hidden="true">
+                {renderIcon(alert.severity, 14)}
+              </span>
+              <div className="alert-banner-copy">
+                <strong>{alert.title}</strong>
+                <span>{alert.detail}</span>
+              </div>
+              <div className="alert-banner-actions">
+                <button
+                  type="button"
+                  className="alert-banner-link"
+                  onClick={() => navigate(alert.href)}
+                >
+                  Open
+                  <ArrowRight size={13} />
+                </button>
+                {alert.severity !== "critical" && (
+                  <button
+                    type="button"
+                    className="alert-banner-dismiss"
+                    aria-label={`Dismiss ${alert.title}`}
+                    onClick={() => dismiss(alert.id)}
+                  >
+                    <X size={13} />
+                  </button>
+                )}
+              </div>
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
+  );
+}
+
 function Brand() {
   return (
     <div className="brand">

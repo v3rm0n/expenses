@@ -1,10 +1,14 @@
 import path from "node:path";
 import { config, assertConfig } from "../src/server/config";
-import { writeBackup } from "./archive";
+import { writeBackup } from "../src/server/backup";
+
 assertConfig();
 const output = path.resolve(
   process.argv[2] ||
-    `backups/expenses-${new Date().toISOString().replace(/[:.]/g, "-")}.enc`,
+    path.join(
+      config.backupDir,
+      `expenses-${new Date().toISOString().replace(/[:.]/g, "-")}.enc`,
+    ),
 );
 await writeBackup(
   config.databaseUrl,

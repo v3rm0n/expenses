@@ -113,6 +113,17 @@ import {
   loadSpendingPlan,
   saveSpendingPlan,
 } from "./spending-plan";
+import {
+  getActiveAlerts,
+  getAlertConfigSummary,
+  saveAlertConfig,
+  sendTestAlert,
+} from "./alerts";
+import {
+  getBackupSchedule,
+  runScheduledBackup,
+  saveBackupSchedule,
+} from "./backup";
 import { recurringCharges, setRecurringDismissed } from "./recurring";
 
 const identifier = z.string().regex(/^[\w-]{1,100}$/);
@@ -237,6 +248,11 @@ export async function handleApi(
     }
     if (route === "state" && method === "GET")
       return json(await applicationState());
+    if (route === "alerts" && method === "GET")
+      return json({
+        alerts: await getActiveAlerts(),
+        config: await getAlertConfigSummary(),
+      });
     if (
       ["financial-overview", "spending-plan"].includes(route) &&
       method === "GET"
@@ -1461,6 +1477,50 @@ export async function handleApi(
         .strict()
         .parse(await request.json());
       return json(await saveImportStartDate(input.startDate));
+    }
+    if (route === "settings/alerts" && method === "POST") {
+      const input = z
+        .object({
+          enabled: z.boolean(),
+          format: z.enum(["generic", "ntfy"]),
+          webhookUrl: z.string().max(2048).optional(),
+          token: z.string().max(1000).optional(),
+          clearToken: z.boolean().optional(),
+          clearWebhook: z.boolean().optional(),
+          categories: z
+            .object({
+              consent: z.boolean(),
+              sync: z.boolean(),
+              worker: z.boolean(),
+              budget: z.boolean(),
+            })
+            .strict(),
+          budgetThresholdPercent: z.number().int().min(50).max(100),
+        })
+        .strict()
+        .parse(await request.json());
+      return json(await saveAlertConfig(input));
+    }
+    if (route === "settings/alerts/test" && method === "POST") {
+      return json(await sendTestAlert());
+    }
+    if (route === "settings/backup" && method === "GET") {
+      return json(await getBackupSchedule());
+    }
+    if (route === "settings/backup" && method === "POST") {
+      const input = z
+        .object({
+          frequency: z.enum(["off", "daily", "weekly"]),
+          retentionCount: z.number().int().min(1).max(90),
+        })
+        .strict()
+        .parse(await request.json());
+      return json(await saveBackupSchedule(input));
+    }
+    if (route === "settings/backup/run" && method === "POST") {
+      return json(
+        await runScheduledBackup({ throwOnBusy: true, throwOnError: true }),
+      );
     }
     if (route === "settings/lidl" && method === "POST") {
       const input = z

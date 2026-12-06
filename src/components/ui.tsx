@@ -1,6 +1,7 @@
 "use client";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { ArrowRight, LoaderCircle, Inbox } from "lucide-react";
+import type { OperationalAlert } from "../lib/alerts";
 export function updateQuery(
   values: Record<string, string | null>,
   resetPage = false,
@@ -295,6 +296,7 @@ export type AppState = {
   accounts: Account[];
   currencies: string[];
   review: { transactions: number; receipts: number; emails: number };
+  alerts: OperationalAlert[];
   appUrl: string;
 };
 export type AppContext = {
