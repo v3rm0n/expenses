@@ -6,10 +6,13 @@ import {
   transactionNeedsReviewSql,
 } from "./transaction-review";
 import { transactionVisible, journalVisible } from "./account-visibility";
-import type {
-  Contributions,
-  MonthlyTotals,
-  SpendingAnalysis,
+import {
+  earnSpendSummary,
+  type Contributions,
+  type MonthlyCategoryBudget,
+  type MonthlyTotals,
+  type PreviousYearSummary,
+  type SpendingAnalysis,
 } from "../lib/spending-analysis";
 
 export function dateWindow(month: string) {
@@ -25,8 +28,8 @@ export function dateWindow(month: string) {
   return { from, to };
 }
 export function periodWindow(month: string, months: number) {
-  if (!Number.isInteger(months) || months < 1 || months > 12)
-    throw new AppError("Choose a period from 1 to 12 months.");
+  if (!Number.isInteger(months) || months < 1 || months > 24)
+    throw new AppError("Choose a period from 1 to 24 months.");
   const { from: endMonth, to } = dateWindow(month);
   const start = new Date(`${endMonth}T12:00:00Z`);
   start.setUTCMonth(start.getUTCMonth() - (months - 1));
@@ -165,7 +168,20 @@ export async function spendingAnalysis(
   periodMonths = 6,
 ): Promise<SpendingAnalysis> {
   const { from, to } = periodWindow(month, periodMonths);
-  const [months, categories, merchants, contributions] = await Promise.all([
+  const priorMonthDate = new Date(`${month}-01T12:00:00Z`);
+  priorMonthDate.setUTCFullYear(priorMonthDate.getUTCFullYear() - 1);
+  const priorMonth = priorMonthDate.toISOString().slice(0, 7);
+  const priorWindow = periodWindow(priorMonth, periodMonths);
+  const budgetPrefix = `spending-plan:${currency}:`;
+  const [
+    months,
+    categories,
+    merchants,
+    contributions,
+    priorMonths,
+    priorCategories,
+    budgetRows,
+  ] = await Promise.all([
     monthlyTrend(month, currency, periodMonths),
     query<SpendingAnalysis["categories"][number]>(
       `SELECT to_char(t.booked_at,'YYYY-MM') AS month,c.id,c.name,c.color,sum(a.amount)::bigint AS amount
@@ -175,14 +191,80 @@ export async function spendingAnalysis(
       [currency, from, to],
     ),
     query<SpendingAnalysis["merchants"][number]>(
-      `SELECT to_char(t.booked_at,'YYYY-MM') AS month,a.category_id,merchant_name(t.merchant) AS merchant,sum(a.amount)::bigint AS amount
+      `SELECT to_char(t.booked_at,'YYYY-MM') AS month,a.category_id,merchant_name(t.merchant) AS merchant,sum(a.amount)::bigint AS amount,count(distinct t.id)::int AS count
       FROM ledger_allocations a JOIN ledger_transactions t ON t.id=a.transaction_id
       WHERE t.status='BOOK' AND t.kind IN ('expense','refund') AND t.currency=$1 AND t.booked_at >= $2 AND t.booked_at < $3
       GROUP BY month,a.category_id,merchant_name(t.merchant) ORDER BY month,merchant,a.category_id`,
       [currency, from, to],
     ),
     contributionTotals(currency, from, to),
+    monthlyTrend(priorMonth, currency, periodMonths),
+    query<{ month: string; id: string; amount: number }>(
+      `SELECT to_char(t.booked_at,'YYYY-MM') AS month,c.id,sum(a.amount)::bigint AS amount
+      FROM ledger_allocations a JOIN ledger_transactions t ON t.id=a.transaction_id JOIN categories c ON c.id=a.category_id
+      WHERE t.status='BOOK' AND t.kind IN ('expense','refund') AND t.currency=$1 AND t.booked_at >= $2 AND t.booked_at < $3
+      GROUP BY month,c.id ORDER BY month,c.id`,
+      [currency, priorWindow.from, priorWindow.to],
+    ),
+    query<{
+      key: string;
+      value: {
+        plan?: {
+          budgets?: Array<{ categoryId?: unknown; amount?: unknown }>;
+        };
+      };
+    }>(
+      `SELECT key,value FROM settings WHERE key LIKE $1 AND key >= $2 AND key <= $3 ORDER BY key`,
+      [
+        `${budgetPrefix}%`,
+        `${budgetPrefix}${from.slice(0, 7)}`,
+        `${budgetPrefix}${month}`,
+      ],
+    ),
   ]);
+  const priorSummary = earnSpendSummary(priorMonths);
+  const priorCategoryTotals = new Map<string, number>();
+  for (const row of priorCategories) {
+    priorCategoryTotals.set(
+      row.id,
+      (priorCategoryTotals.get(row.id) ?? 0) + row.amount,
+    );
+  }
+  const previousYear: PreviousYearSummary = {
+    from: priorWindow.from,
+    to: priorWindow.to,
+    spending: priorSummary.spending,
+    income: priorSummary.income,
+    netCashFlow: priorSummary.afterContributions,
+    activeMonths: priorSummary.activeMonths,
+    categories: [...priorCategoryTotals].map(([id, amount]) => ({
+      id,
+      amount,
+    })),
+    monthlyCategories: priorCategories,
+  };
+  const budgets: MonthlyCategoryBudget[] = [];
+  for (const row of budgetRows) {
+    const budgetMonth = row.key.slice(budgetPrefix.length);
+    if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(budgetMonth)) continue;
+    const planBudgets = row.value?.plan?.budgets;
+    if (!Array.isArray(planBudgets)) continue;
+    for (const item of planBudgets) {
+      if (
+        item &&
+        typeof item.categoryId === "string" &&
+        typeof item.amount === "number" &&
+        Number.isFinite(item.amount) &&
+        item.amount >= 0
+      ) {
+        budgets.push({
+          month: budgetMonth,
+          category_id: item.categoryId,
+          budget: Math.round(item.amount),
+        });
+      }
+    }
+  }
   return {
     month,
     currency,
@@ -192,6 +274,8 @@ export async function spendingAnalysis(
     categories,
     merchants,
     ...contributions,
+    previousYear,
+    budgets,
   };
 }
 
@@ -224,7 +308,7 @@ export function transactionFilters(
   if (params.get("status")) add("t.status=?", params.get("status"));
   if (params.get("search"))
     add(
-      "(t.merchant ILIKE ? OR merchant_name(t.merchant) ILIKE ? OR t.description ILIKE ? OR t.note ILIKE ?)",
+      "(t.merchant ILIKE ? OR merchant_name(t.merchant) ILIKE ? OR t.description ILIKE ? OR t.note ILIKE ? OR EXISTS(SELECT 1 FROM receipt_payments rp JOIN receipt_items ri ON ri.receipt_id=rp.receipt_id WHERE rp.transaction_id=t.id AND ri.description ILIKE ?))",
       `%${params.get("search")!.slice(0, 200)}%`,
     );
   if (params.get("minimum"))
@@ -293,17 +377,40 @@ export async function transactionList(params: URLSearchParams, db: DB = pool) {
 }
 const receiptColumns = `SELECT r.*,coalesce((SELECT sum(p.amount)::bigint FROM receipt_payments p WHERE p.receipt_id=r.id),0) AS linked_amount,
     (SELECT count(*)::int FROM receipt_items ri WHERE ri.receipt_id=r.id) AS item_count FROM receipts r`;
-function receiptFilters(params: URLSearchParams) {
+const RECEIPT_STATUSES = new Set([
+  "review",
+  "ready",
+  "matched",
+  "processing",
+  "error",
+]);
+export function receiptFilters(params: URLSearchParams) {
   const conditions = ["r.status<>'duplicate'"],
     values: unknown[] = [];
+  const add = (condition: string, value: unknown) => {
+    values.push(value);
+    conditions.push(condition.replace(/\?/g, `$${values.length}`));
+  };
   if (params.get("review") === "true")
     conditions.push(
       "(r.status IN ('review','ready') OR r.status='matched' AND coalesce((SELECT sum(p.amount) FROM receipt_payments p WHERE p.receipt_id=r.id),0)<abs(r.total))",
     );
-  if (params.get("retailer")) {
-    values.push(params.get("retailer"));
-    conditions.push("r.retailer=$1");
+  if (params.get("retailer")) add("r.retailer=?", params.get("retailer"));
+  const status = params.get("status");
+  if (status) {
+    if (!RECEIPT_STATUSES.has(status))
+      throw new AppError("Choose a valid receipt status.");
+    add("r.status=?", status);
   }
+  if (params.get("from"))
+    add("r.purchased_at>=?", validDate(params.get("from")!));
+  if (params.get("to")) add("r.purchased_at<=?", validDate(params.get("to")!));
+  const search = params.get("search")?.trim();
+  if (search)
+    add(
+      "(coalesce(r.merchant,'') ILIKE ? OR r.filename ILIKE ? OR coalesce(r.receipt_number,'') ILIKE ? OR r.text ILIKE ? OR EXISTS(SELECT 1 FROM receipt_items ri WHERE ri.receipt_id=r.id AND ri.description ILIKE ?))",
+      `%${search.slice(0, 200)}%`,
+    );
   return { where: conditions.join(" AND "), values };
 }
 export async function receiptList(review = false) {
@@ -334,6 +441,31 @@ export async function receiptPage(params: URLSearchParams) {
     `${receiptColumns} WHERE ${where} ORDER BY r.created_at DESC,r.id DESC LIMIT $${values.length + 1} OFFSET $${values.length + 2}`,
     [...values, limit, (page - 1) * limit],
   );
+  const search = params.get("search")?.trim();
+  if (search && rows.length) {
+    const matches = await query<{
+      receipt_id: string;
+      description: string;
+      amount: number;
+    }>(
+      `SELECT receipt_id,description,amount
+      FROM receipt_items
+      WHERE receipt_id=ANY($1::uuid[]) AND description ILIKE $2
+      ORDER BY position`,
+      [rows.map((row) => row.id), `%${search.slice(0, 200)}%`],
+    );
+    const byReceipt = new Map<
+      string,
+      Array<{ description: string; amount: number }>
+    >();
+    for (const match of matches) {
+      const list = byReceipt.get(match.receipt_id) || [];
+      if (list.length < 4)
+        list.push({ description: match.description, amount: match.amount });
+      byReceipt.set(match.receipt_id, list);
+    }
+    for (const row of rows) row.matched_items = byReceipt.get(row.id) || [];
+  }
   return { rows, count: count.count, page, limit };
 }
 export async function receiptDetail(

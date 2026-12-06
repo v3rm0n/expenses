@@ -18,11 +18,19 @@ ENV NODE_ENV=production \
     HOST=0.0.0.0 \
     PORT=4317 \
     DATA_DIR=/app/.data \
+    BACKUP_DIR=/app/.data/backups \
     PLAYWRIGHT_BROWSERS_PATH=/opt/playwright
 
 COPY --from=build /app/package.json /app/package-lock.json ./
 COPY --from=build /app/node_modules ./node_modules
 RUN npx --no-install playwright install --with-deps chromium \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl gnupg \
+    && install -d /usr/share/postgresql-common/pgdg \
+    && curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc \
+    && echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt bookworm-pgdg main" > /etc/apt/sources.list.d/pgdg.list \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends postgresql-client-17 \
     && rm -rf /var/lib/apt/lists/* \
     && chmod -R a+rX /opt/playwright
 

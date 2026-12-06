@@ -257,6 +257,7 @@ export type Receipt = {
   updated_at: string;
   content_type: string;
   text: string;
+  matched_items?: Array<{ description: string; amount: number }>;
 };
 export type ReceiptDetail = Receipt & {
   suggested_categories: Category[];

@@ -69,6 +69,7 @@ import {
   transactionList,
   dateWindow,
 } from "./reporting";
+import { productAnalytics } from "./product-analytics";
 import {
   availableBanks,
   bankingRequest,
@@ -123,6 +124,7 @@ import {
   runScheduledBackup,
   saveBackupSchedule,
 } from "./backup";
+import { recurringCharges, setRecurringDismissed } from "./recurring";
 
 const identifier = z.string().regex(/^[\w-]{1,100}$/);
 const uuid = (value: string) => z.uuid().parse(value);
@@ -281,6 +283,28 @@ export async function handleApi(
       return json(
         await saveSpendingPlan(input.month, input.currency, input.plan),
       );
+    }
+    if (route === "recurring" && method === "GET") {
+      const month =
+        params.get("month") ||
+        new Intl.DateTimeFormat("sv-SE", {
+          timeZone: config.timeZone,
+          year: "numeric",
+          month: "2-digit",
+        }).format(new Date());
+      const currency = currencyInput.parse(params.get("currency") || "EUR");
+      return json(await recurringCharges(currency, month));
+    }
+    if (route === "recurring/dismiss" && method === "POST") {
+      const input = z
+        .object({
+          key: z.string().trim().min(1).max(200),
+          dismissed: z.boolean(),
+        })
+        .strict()
+        .parse(await request.json());
+      const result = await setRecurringDismissed(input.key, input.dismissed);
+      return json({ ok: true, ...result });
     }
     if (route === "accounting/accounts" && method === "POST") {
       const input = z
@@ -446,18 +470,32 @@ export async function handleApi(
             month: "2-digit",
           }).format(new Date()),
         currency = currencyInput.parse(params.get("currency") || "EUR");
+      if (route === "overview")
+        return json(
+          await overview(
+            month,
+            currency,
+            params.has("months") ? Number(params.get("months")) : 1,
+          ),
+        );
+      const fromParam = params.get("from"),
+        toParam = params.get("to");
+      if (fromParam || toParam) {
+        if (!fromParam || !toParam)
+          throw new AppError("Provide both from and to months (YYYY-MM).");
+        dateWindow(fromParam);
+        dateWindow(toParam);
+        const [fromY, fromM] = fromParam.split("-").map(Number);
+        const [toY, toM] = toParam.split("-").map(Number);
+        const span = (toY - fromY) * 12 + (toM - fromM) + 1;
+        return json(await spendingAnalysis(toParam, currency, span));
+      }
       return json(
-        await (route === "overview"
-          ? overview(
-              month,
-              currency,
-              params.has("months") ? Number(params.get("months")) : 1,
-            )
-          : spendingAnalysis(
-              month,
-              currency,
-              params.has("months") ? Number(params.get("months")) : 6,
-            )),
+        await spendingAnalysis(
+          month,
+          currency,
+          params.has("months") ? Number(params.get("months")) : 6,
+        ),
       );
     }
     if (route === "transactions" && method === "GET")
@@ -880,6 +918,8 @@ export async function handleApi(
     }
     if (route === "receipts" && method === "GET")
       return json(await receiptPage(params));
+    if (route === "product-analytics" && method === "GET")
+      return json(await productAnalytics(params));
     if (route === "receipts/upload" && method === "POST") {
       const limit = 100 * 1024 * 1024;
       if (Number(request.headers.get("content-length")) > limit)

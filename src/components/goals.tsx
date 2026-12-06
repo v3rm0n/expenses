@@ -1,21 +1,30 @@
 "use client";
-import { useState, type FormEvent } from "react";
-import { Plus, Trash2 } from "lucide-react";
-import { decimalMoney, parseMoney } from "../lib/money";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { Plus, RotateCcw, Trash2 } from "lucide-react";
+import { decimalMoney, formatMoney, parseMoney } from "../lib/money";
 import { monthLabel } from "../lib/dates";
+import { normalize } from "../lib/classification";
 import {
   emptyPlan,
   projectsDailyPace,
   type SpendingPlan,
   type FinancialOverview,
 } from "../lib/spending-plan";
+import type {
+  BillMatchResult,
+  RecurringCadence,
+  RecurringCharge,
+  RecurringOverview,
+} from "../lib/recurring";
 import {
   api,
   useData,
   Loading,
   ErrorMessage,
+  Badge,
   SectionTitle,
   TextLink,
+  shortDate,
   type AppContext,
 } from "./ui";
 import { GoalProgress } from "./financial-overview";
@@ -27,6 +36,22 @@ export function GoalsView({ context: ctx }: { context: AppContext }) {
     `financial-overview?month=${ctx.month}&currency=${ctx.currency}`,
     ctx.revision,
   );
+  const [queuedBill, setQueuedBill] = useState<{
+    seq: number;
+    charge: RecurringCharge;
+  } | null>(null);
+  const [draftMatchKeys, setDraftMatchKeys] = useState<string[] | null>(null);
+  const billsSectionRef = useRef<HTMLFieldSetElement | null>(null);
+
+  const existingMatchKeys = useMemo(() => {
+    if (draftMatchKeys !== null) return new Set(draftMatchKeys);
+    return new Set(
+      (data?.plan.bills ?? [])
+        .map((bill) => normalize(bill.matchMerchant || bill.name))
+        .filter(Boolean),
+    );
+  }, [draftMatchKeys, data?.plan.bills]);
+
   if (!data)
     return (
       <>
@@ -54,6 +79,24 @@ export function GoalsView({ context: ctx }: { context: AppContext }) {
         key={`${ctx.month}-${ctx.currency}`}
         context={ctx}
         initial={data.plan}
+        billMatches={data.billMatches}
+        queuedBill={queuedBill}
+        billsSectionRef={billsSectionRef}
+        onDraftMatchKeysChange={setDraftMatchKeys}
+      />
+      <RecurringChargesPanel
+        context={ctx}
+        existingMatchKeys={existingMatchKeys}
+        onAddBill={(charge) => {
+          setQueuedBill((previous) => ({
+            seq: (previous?.seq ?? 0) + 1,
+            charge,
+          }));
+          billsSectionRef.current?.scrollIntoView({
+            behavior: "smooth",
+            block: "start",
+          });
+        }}
       />
       <ContributionHistory
         context={ctx}
@@ -74,12 +117,20 @@ const moneyFields = [
   "cashBalance",
 ] as const;
 type MoneyField = (typeof moneyFields)[number];
+type DraftBill = Omit<
+  SpendingPlan["bills"][number],
+  "amount" | "matchMerchant" | "matchPattern"
+> & {
+  amount: string;
+  matchMerchant: string;
+  matchPattern: string;
+};
 type Draft = Record<MoneyField, string> & {
   nextPayday: string;
   budgets: (Omit<SpendingPlan["budgets"][number], "amount"> & {
     amount: string;
   })[];
-  bills: (Omit<SpendingPlan["bills"][number], "amount"> & { amount: string })[];
+  bills: DraftBill[];
 };
 function draftFrom(plan: SpendingPlan, currency: string): Draft {
   const values = Object.fromEntries(
@@ -98,6 +149,8 @@ function draftFrom(plan: SpendingPlan, currency: string): Draft {
     bills: plan.bills.map((row) => ({
       ...row,
       amount: decimalMoney(row.amount, currency),
+      matchMerchant: row.matchMerchant || "",
+      matchPattern: row.matchPattern || "",
     })),
   };
 }
@@ -105,9 +158,17 @@ function draftFrom(plan: SpendingPlan, currency: string): Draft {
 function PlanForm({
   context: ctx,
   initial,
+  billMatches,
+  queuedBill,
+  billsSectionRef,
+  onDraftMatchKeysChange,
 }: {
   context: AppContext;
   initial: SpendingPlan;
+  billMatches: BillMatchResult[];
+  queuedBill: { seq: number; charge: RecurringCharge } | null;
+  billsSectionRef: React.RefObject<HTMLFieldSetElement | null>;
+  onDraftMatchKeysChange: (keys: string[]) => void;
 }) {
   const spendingCategories = ctx.state.categories.filter(
     (category) => !["investments", "pension"].includes(category.id),
@@ -116,6 +177,49 @@ function PlanForm({
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
+  const lastQueuedSeq = useRef(0);
+  const matchByBillId = useMemo(
+    () => new Map(billMatches.map((item) => [item.billId, item])),
+    [billMatches],
+  );
+
+  useEffect(() => {
+    onDraftMatchKeysChange(
+      draft.bills
+        .map((bill) => normalize(bill.matchMerchant || bill.name))
+        .filter(Boolean),
+    );
+  }, [draft.bills, onDraftMatchKeysChange]);
+
+  useEffect(() => {
+    if (!queuedBill || queuedBill.seq === lastQueuedSeq.current) return;
+    lastQueuedSeq.current = queuedBill.seq;
+    const { charge } = queuedBill;
+    const validCategory =
+      charge.categoryId &&
+      spendingCategories.some((category) => category.id === charge.categoryId)
+        ? charge.categoryId
+        : null;
+    setDraft((previous) => ({
+      ...previous,
+      bills: [
+        ...previous.bills,
+        {
+          id: crypto.randomUUID(),
+          name: charge.merchant.slice(0, 100),
+          amount: decimalMoney(charge.latestAmount, ctx.currency),
+          dueDay: charge.expectedDueDay,
+          status: "unpaid" as const,
+          categoryId: validCategory,
+          matchMerchant: charge.merchant,
+          matchPattern: "",
+        },
+      ],
+    }));
+    setMessage(
+      `Added ${charge.merchant} to bills. Review details and save your spending plan.`,
+    );
+  }, [queuedBill, ctx.currency, spendingCategories]);
   const update = (field: MoneyField | "nextPayday", value: string) => {
     setDraft((previous) => ({ ...previous, [field]: value }));
     setMessage("");
@@ -144,8 +248,14 @@ function PlanForm({
           amount: money(row.amount),
         })),
         bills: draft.bills.map((row) => ({
-          ...row,
+          id: row.id,
+          name: row.name,
           amount: money(row.amount),
+          dueDay: row.dueDay,
+          status: row.status,
+          categoryId: row.categoryId,
+          matchMerchant: row.matchMerchant.trim() || null,
+          matchPattern: row.matchPattern.trim() || null,
         })),
       };
       await api("spending-plan", {
@@ -393,13 +503,13 @@ function PlanForm({
             Add category limit
           </button>
         </fieldset>
-        <fieldset disabled={busy}>
+        <fieldset disabled={busy} ref={billsSectionRef}>
           <legend>Bills and recurring commitments</legend>
           <p className="form-help">
-            Add bills you expect this month. Choose Booked or Pending only when
-            the matching payment is already in the app. This avoids reserving it
-            twice. Only booked bills are removed from the variable-spending
-            pace. The checklist does not create transactions.
+            Add bills you expect this month. Optionally set a merchant name (and
+            description pattern) to auto-match booked or pending payments so
+            they are not reserved twice. Manual Booked or Pending status is
+            always respected.
           </p>
           <div className="plan-rows">
             {draft.bills.map((bill, index) => {
@@ -410,93 +520,164 @@ function PlanForm({
                     i === index ? { ...item, ...values } : item,
                   ),
                 }));
+              const match = matchByBillId.get(bill.id);
               return (
-                <div className="bill-edit-row" key={bill.id}>
-                  <label>
-                    Bill name
-                    <input
-                      required
-                      maxLength={100}
-                      aria-label={`Bill name ${index + 1}`}
-                      value={bill.name}
-                      onChange={(event) => change({ name: event.target.value })}
-                    />
-                  </label>
-                  <label>
-                    Amount
-                    <input
-                      required
-                      inputMode="decimal"
-                      aria-label={`Bill amount ${index + 1}`}
-                      value={bill.amount}
-                      onChange={(event) =>
-                        change({ amount: event.target.value })
-                      }
-                    />
-                  </label>
-                  <label>
-                    Due day
-                    <input
-                      type="number"
-                      required
-                      min={1}
-                      max={31}
-                      aria-label={`Bill due day ${index + 1}`}
-                      value={bill.dueDay}
-                      onChange={(event) =>
-                        change({ dueDay: Number(event.target.value) })
-                      }
-                    />
-                  </label>
-                  <label>
-                    Category
-                    <select
-                      aria-label={`Bill category ${index + 1}`}
-                      value={bill.categoryId || ""}
-                      onChange={(event) =>
-                        change({ categoryId: event.target.value || null })
+                <div className="bill-edit-card" key={bill.id}>
+                  <div className="bill-edit-row">
+                    <label>
+                      Bill name
+                      <input
+                        required
+                        maxLength={100}
+                        aria-label={`Bill name ${index + 1}`}
+                        value={bill.name}
+                        onChange={(event) =>
+                          change({ name: event.target.value })
+                        }
+                      />
+                    </label>
+                    <label>
+                      Amount
+                      <input
+                        required
+                        inputMode="decimal"
+                        aria-label={`Bill amount ${index + 1}`}
+                        value={bill.amount}
+                        onChange={(event) =>
+                          change({ amount: event.target.value })
+                        }
+                      />
+                    </label>
+                    <label>
+                      Due day
+                      <input
+                        type="number"
+                        required
+                        min={1}
+                        max={31}
+                        aria-label={`Bill due day ${index + 1}`}
+                        value={bill.dueDay}
+                        onChange={(event) =>
+                          change({ dueDay: Number(event.target.value) })
+                        }
+                      />
+                    </label>
+                    <label>
+                      Category
+                      <select
+                        aria-label={`Bill category ${index + 1}`}
+                        value={bill.categoryId || ""}
+                        onChange={(event) =>
+                          change({ categoryId: event.target.value || null })
+                        }
+                      >
+                        <option value="">Not assigned</option>
+                        {spendingCategories.map((category) => (
+                          <option key={category.id} value={category.id}>
+                            {category.name}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <label>
+                      Payment status
+                      <select
+                        aria-label={`Bill status ${index + 1}`}
+                        value={bill.status}
+                        onChange={(event) =>
+                          change({
+                            status: event.target
+                              .value as SpendingPlan["bills"][number]["status"],
+                          })
+                        }
+                      >
+                        <option value="unpaid">Unpaid</option>
+                        <option value="pending">Pending in app</option>
+                        <option value="paid">Booked in app</option>
+                      </select>
+                    </label>
+                    <button
+                      type="button"
+                      className="icon-button"
+                      aria-label={`Remove bill ${index + 1}`}
+                      onClick={() =>
+                        setDraft((previous) => ({
+                          ...previous,
+                          bills: previous.bills.filter(
+                            (item) => item.id !== bill.id,
+                          ),
+                        }))
                       }
                     >
-                      <option value="">Not assigned</option>
-                      {spendingCategories.map((category) => (
-                        <option key={category.id} value={category.id}>
-                          {category.name}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                  <label>
-                    Payment status
-                    <select
-                      aria-label={`Bill status ${index + 1}`}
-                      value={bill.status}
-                      onChange={(event) =>
-                        change({
-                          status: event.target
-                            .value as SpendingPlan["bills"][number]["status"],
-                        })
-                      }
-                    >
-                      <option value="unpaid">Unpaid</option>
-                      <option value="pending">Pending in app</option>
-                      <option value="paid">Booked in app</option>
-                    </select>
-                  </label>
-                  <button
-                    type="button"
-                    className="icon-button"
-                    aria-label={`Remove bill ${index + 1}`}
-                    onClick={() =>
-                      setDraft((previous) => ({
-                        ...previous,
-                        bills: previous.bills.filter(
-                          (item) => item.id !== bill.id,
-                        ),
-                      }))
-                    }
-                  >
-                    <Trash2 size={17} />
-                  </button>
+                      <Trash2 size={17} />
+                    </button>
+                  </div>
+                  <div className="bill-match-row">
+                    <label>
+                      Match merchant
+                      <input
+                        maxLength={200}
+                        aria-label={`Bill match merchant ${index + 1}`}
+                        placeholder="Optional, e.g. Spotify"
+                        value={bill.matchMerchant}
+                        onChange={(event) =>
+                          change({ matchMerchant: event.target.value })
+                        }
+                      />
+                    </label>
+                    <label>
+                      Match pattern
+                      <input
+                        maxLength={200}
+                        aria-label={`Bill match pattern ${index + 1}`}
+                        placeholder="Optional description text"
+                        value={bill.matchPattern}
+                        onChange={(event) =>
+                          change({ matchPattern: event.target.value })
+                        }
+                      />
+                    </label>
+                  </div>
+                  {match?.autoMatched && (
+                    <div className="bill-match-status">
+                      <Badge
+                        variant={
+                          match.effectiveStatus === "paid"
+                            ? "success"
+                            : "warning"
+                        }
+                      >
+                        {match.effectiveStatus === "paid"
+                          ? "Auto-paid"
+                          : "Auto-pending"}
+                      </Badge>
+                      <span>
+                        Matched{" "}
+                        {match.matchedAmount !== null
+                          ? formatMoney(match.matchedAmount, ctx.currency)
+                          : ""}
+                        {match.matchedDate
+                          ? ` on ${shortDate(match.matchedDate)}`
+                          : ""}
+                        {match.matchedMerchant
+                          ? ` · ${match.matchedMerchant}`
+                          : ""}
+                      </span>
+                      {match.transactionId && (
+                        <button
+                          type="button"
+                          className="inline-link"
+                          onClick={() =>
+                            ctx.navigate(
+                              `/transactions/${match.transactionId}?returnTo=/goals`,
+                            )
+                          }
+                        >
+                          View payment
+                        </button>
+                      )}
+                    </div>
+                  )}
                 </div>
               );
             })}
@@ -516,6 +697,8 @@ function PlanForm({
                     dueDay: 1,
                     status: "unpaid" as const,
                     categoryId: null,
+                    matchMerchant: "",
+                    matchPattern: "",
                   },
                 ],
               }))
@@ -558,6 +741,207 @@ function PlanForm({
           </button>
         </div>
       </form>
+    </section>
+  );
+}
+
+function cadenceLabel(cadence: RecurringCadence): string {
+  return cadence === "monthly"
+    ? "Monthly"
+    : cadence === "quarterly"
+      ? "Quarterly"
+      : "Yearly";
+}
+
+function RecurringChargesPanel({
+  context: ctx,
+  existingMatchKeys,
+  onAddBill,
+}: {
+  context: AppContext;
+  existingMatchKeys: Set<string>;
+  onAddBill: (charge: RecurringCharge) => void;
+}) {
+  const { data, error, loading } = useData<RecurringOverview>(
+    `recurring?currency=${ctx.currency}&month=${ctx.month}`,
+    ctx.revision,
+  );
+  const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [showDismissed, setShowDismissed] = useState(false);
+
+  const categoryById = useMemo(
+    () =>
+      new Map(ctx.state.categories.map((category) => [category.id, category])),
+    [ctx.state.categories],
+  );
+
+  async function toggleDismiss(key: string, dismissed: boolean) {
+    setBusyKey(key);
+    setActionError(null);
+    try {
+      await api("recurring/dismiss", { key, dismissed });
+      ctx.refresh();
+      ctx.notify(
+        dismissed
+          ? "Recurring suggestion dismissed."
+          : "Recurring suggestion restored.",
+      );
+    } catch (e) {
+      setActionError(
+        e instanceof Error
+          ? e.message
+          : "Could not update recurring suggestion.",
+      );
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
+  return (
+    <section className="panel">
+      <SectionTitle
+        title="Recurring charges & subscriptions"
+        description={
+          data
+            ? data.items.length
+              ? `${data.items.length} detected in ${ctx.currency} · ${formatMoney(data.totalMonthlyCost, ctx.currency)}/mo estimated`
+              : `No recurring charges detected in ${ctx.currency} history yet.`
+            : "Analyzing booked expense history for recurring subscriptions and bills."
+        }
+      />
+      <ErrorMessage message={error || actionError} />
+      {loading && !data && <Loading />}
+      {data && data.items.length > 0 && (
+        <div className="recurring-list">
+          {data.items.map((item) => {
+            const category = item.categoryId
+              ? categoryById.get(item.categoryId)
+              : undefined;
+            const inBills = existingMatchKeys.has(item.key);
+            return (
+              <div className="recurring-row" key={item.key}>
+                <div className="recurring-info">
+                  <div className="recurring-title">
+                    <strong>{item.merchant}</strong>
+                    <Badge>{cadenceLabel(item.cadence)}</Badge>
+                    {category && (
+                      <Badge>
+                        <i style={{ background: category.color }} />
+                        {category.name}
+                      </Badge>
+                    )}
+                    {item.priceChanged && item.priceChangeAmount !== null && (
+                      <Badge
+                        variant={
+                          item.priceChangeAmount > 0 ? "warning" : "success"
+                        }
+                      >
+                        {item.priceChangeAmount > 0 ? "+" : ""}
+                        {formatMoney(item.priceChangeAmount, ctx.currency)}
+                        {item.priceChangePercent !== null
+                          ? ` (${item.priceChangePercent > 0 ? "+" : ""}${item.priceChangePercent}%)`
+                          : ""}
+                      </Badge>
+                    )}
+                  </div>
+                  <small className="recurring-meta">
+                    Last {shortDate(item.lastDate)} · Next expected{" "}
+                    {shortDate(item.nextExpectedDate)} · {item.occurrences}{" "}
+                    charges
+                  </small>
+                </div>
+                <div className="recurring-actions">
+                  <div className="recurring-amount">
+                    <strong>
+                      {formatMoney(item.latestAmount, ctx.currency)}
+                    </strong>
+                    {item.cadence !== "monthly" ? (
+                      <small>
+                        {formatMoney(item.monthlyCost, ctx.currency)}/mo
+                      </small>
+                    ) : item.latestAmount !== item.typicalAmount ? (
+                      <small>
+                        Typical {formatMoney(item.typicalAmount, ctx.currency)}
+                      </small>
+                    ) : null}
+                  </div>
+                  <div className="recurring-buttons">
+                    {inBills ? (
+                      <Badge variant="success">In bills</Badge>
+                    ) : (
+                      <button
+                        type="button"
+                        className="button subtle"
+                        onClick={() => onAddBill(item)}
+                      >
+                        <Plus size={15} />
+                        Add to bills
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="button subtle"
+                      disabled={busyKey === item.key}
+                      onClick={() => toggleDismiss(item.key, true)}
+                    >
+                      Dismiss
+                    </button>
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+      {data && data.items.length === 0 && (
+        <p className="planning-empty">
+          Charges that repeat monthly, quarterly, or yearly across your booked
+          expenses will appear here so you can track price changes or add them
+          to your bills.
+        </p>
+      )}
+      {data && data.dismissed.length > 0 && (
+        <div className="recurring-dismissed-section">
+          <button
+            type="button"
+            className="inline-link"
+            onClick={() => setShowDismissed((value) => !value)}
+          >
+            {showDismissed ? "Hide" : "Show"} dismissed suggestions (
+            {data.dismissed.length})
+          </button>
+          {showDismissed && (
+            <div className="recurring-list is-dismissed">
+              {data.dismissed.map((item) => (
+                <div className="recurring-row" key={item.key}>
+                  <div className="recurring-info">
+                    <div className="recurring-title">
+                      <strong>{item.merchant}</strong>
+                      <Badge>{cadenceLabel(item.cadence)}</Badge>
+                    </div>
+                    <small className="recurring-meta">
+                      {formatMoney(item.typicalAmount, ctx.currency)} · Last{" "}
+                      {shortDate(item.lastDate)}
+                    </small>
+                  </div>
+                  <div className="recurring-actions">
+                    <button
+                      type="button"
+                      className="button subtle"
+                      disabled={busyKey === item.key}
+                      onClick={() => toggleDismiss(item.key, false)}
+                    >
+                      <RotateCcw size={14} />
+                      Restore
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
     </section>
   );
 }

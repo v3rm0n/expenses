@@ -43,6 +43,45 @@ function dbArgs(url: string) {
   ];
 }
 
+async function dumpDatabase(databaseUrl: string, dumpPath: string) {
+  const parsed = new URL(databaseUrl);
+  const directArgs = [
+    ...(parsed.hostname ? ["--host", parsed.hostname] : []),
+    ...(parsed.port ? ["--port", parsed.port] : []),
+    ...dbArgs(databaseUrl),
+    "--format=custom",
+    "--no-owner",
+    "--no-privileges",
+    "--exclude-schema=pgboss",
+    "--file",
+    dumpPath,
+  ];
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  if (parsed.password) env.PGPASSWORD = decodeURIComponent(parsed.password);
+  try {
+    await exec("pg_dump", directArgs, { env });
+    await chmod(dumpPath, 0o600);
+    return;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") throw error;
+  }
+  const dump = await docker([
+    "compose",
+    "--env-file",
+    ".env.local",
+    "exec",
+    "-T",
+    "db",
+    "pg_dump",
+    ...dbArgs(databaseUrl),
+    "--format=custom",
+    "--no-owner",
+    "--no-privileges",
+    "--exclude-schema=pgboss",
+  ]);
+  await writeFile(dumpPath, dump, { mode: 0o600 });
+}
+
 export async function copyDocuments(source: string, target: string) {
   for (const folder of ["receipts", "emails"]) {
     await mkdir(path.join(/* turbopackIgnore: true */ target, folder), {
@@ -86,23 +125,7 @@ export async function writeBackup(
   try {
     // Originals are immutable and never deleted. Dump first, then copy files:
     // any file referenced by this DB snapshot already exists in the store.
-    const dump = await docker([
-      "compose",
-      "--env-file",
-      ".env.local",
-      "exec",
-      "-T",
-      "db",
-      "pg_dump",
-      ...dbArgs(databaseUrl),
-      "--format=custom",
-      "--no-owner",
-      "--no-privileges",
-      "--exclude-schema=pgboss",
-    ]);
-    await writeFile(path.join(temporary, "database.dump"), dump, {
-      mode: 0o600,
-    });
+    await dumpDatabase(databaseUrl, path.join(temporary, "database.dump"));
     await copyDocuments(dataDir, path.join(temporary, "documents"));
     await writeFile(
       path.join(temporary, "manifest.json"),
