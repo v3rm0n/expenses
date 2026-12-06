@@ -732,6 +732,22 @@
     width: 42px;
     height: 44px;
   }
+  .receipt-view-tabs .tabs {
+    width: 100%;
+  }
+  .receipt-view-tabs .tabs button {
+    flex: 1;
+  }
+  .receipt-review-toggle {
+    grid-column: 1 / -1;
+    min-height: 40px;
+  }
+  .product-detail-panel {
+    padding: 12px 14px 16px;
+  }
+  .product-retailer-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 @media (max-width: 360px) {

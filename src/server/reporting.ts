@@ -224,7 +224,7 @@ export function transactionFilters(
   if (params.get("status")) add("t.status=?", params.get("status"));
   if (params.get("search"))
     add(
-      "(t.merchant ILIKE ? OR merchant_name(t.merchant) ILIKE ? OR t.description ILIKE ? OR t.note ILIKE ?)",
+      "(t.merchant ILIKE ? OR merchant_name(t.merchant) ILIKE ? OR t.description ILIKE ? OR t.note ILIKE ? OR EXISTS(SELECT 1 FROM receipt_payments rp JOIN receipt_items ri ON ri.receipt_id=rp.receipt_id WHERE rp.transaction_id=t.id AND ri.description ILIKE ?))",
       `%${params.get("search")!.slice(0, 200)}%`,
     );
   if (params.get("minimum"))
@@ -293,17 +293,40 @@ export async function transactionList(params: URLSearchParams, db: DB = pool) {
 }
 const receiptColumns = `SELECT r.*,coalesce((SELECT sum(p.amount)::bigint FROM receipt_payments p WHERE p.receipt_id=r.id),0) AS linked_amount,
     (SELECT count(*)::int FROM receipt_items ri WHERE ri.receipt_id=r.id) AS item_count FROM receipts r`;
-function receiptFilters(params: URLSearchParams) {
+const RECEIPT_STATUSES = new Set([
+  "review",
+  "ready",
+  "matched",
+  "processing",
+  "error",
+]);
+export function receiptFilters(params: URLSearchParams) {
   const conditions = ["r.status<>'duplicate'"],
     values: unknown[] = [];
+  const add = (condition: string, value: unknown) => {
+    values.push(value);
+    conditions.push(condition.replace(/\?/g, `$${values.length}`));
+  };
   if (params.get("review") === "true")
     conditions.push(
       "(r.status IN ('review','ready') OR r.status='matched' AND coalesce((SELECT sum(p.amount) FROM receipt_payments p WHERE p.receipt_id=r.id),0)<abs(r.total))",
     );
-  if (params.get("retailer")) {
-    values.push(params.get("retailer"));
-    conditions.push("r.retailer=$1");
+  if (params.get("retailer")) add("r.retailer=?", params.get("retailer"));
+  const status = params.get("status");
+  if (status) {
+    if (!RECEIPT_STATUSES.has(status))
+      throw new AppError("Choose a valid receipt status.");
+    add("r.status=?", status);
   }
+  if (params.get("from"))
+    add("r.purchased_at>=?", validDate(params.get("from")!));
+  if (params.get("to")) add("r.purchased_at<=?", validDate(params.get("to")!));
+  const search = params.get("search")?.trim();
+  if (search)
+    add(
+      "(coalesce(r.merchant,'') ILIKE ? OR r.filename ILIKE ? OR coalesce(r.receipt_number,'') ILIKE ? OR r.text ILIKE ? OR EXISTS(SELECT 1 FROM receipt_items ri WHERE ri.receipt_id=r.id AND ri.description ILIKE ?))",
+      `%${search.slice(0, 200)}%`,
+    );
   return { where: conditions.join(" AND "), values };
 }
 export async function receiptList(review = false) {
@@ -334,6 +357,31 @@ export async function receiptPage(params: URLSearchParams) {
     `${receiptColumns} WHERE ${where} ORDER BY r.created_at DESC,r.id DESC LIMIT $${values.length + 1} OFFSET $${values.length + 2}`,
     [...values, limit, (page - 1) * limit],
   );
+  const search = params.get("search")?.trim();
+  if (search && rows.length) {
+    const matches = await query<{
+      receipt_id: string;
+      description: string;
+      amount: number;
+    }>(
+      `SELECT receipt_id,description,amount
+      FROM receipt_items
+      WHERE receipt_id=ANY($1::uuid[]) AND description ILIKE $2
+      ORDER BY position`,
+      [rows.map((row) => row.id), `%${search.slice(0, 200)}%`],
+    );
+    const byReceipt = new Map<
+      string,
+      Array<{ description: string; amount: number }>
+    >();
+    for (const match of matches) {
+      const list = byReceipt.get(match.receipt_id) || [];
+      if (list.length < 4)
+        list.push({ description: match.description, amount: match.amount });
+      byReceipt.set(match.receipt_id, list);
+    }
+    for (const row of rows) row.matched_items = byReceipt.get(row.id) || [];
+  }
   return { rows, count: count.count, page, limit };
 }
 export async function receiptDetail(

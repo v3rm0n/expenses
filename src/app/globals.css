@@ -3122,6 +3122,139 @@ input[type="color"]::-webkit-color-swatch {
   }
 }
 
+.receipt-matched-items {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 6px;
+}
+
+.receipt-matched-items .badge {
+  font-size: 11px;
+  max-width: 280px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.receipt-review-toggle {
+  margin: 0;
+  white-space: nowrap;
+  padding: 0 4px;
+  font-size: 13px;
+  color: var(--ink-secondary);
+}
+
+.product-summary-facts {
+  border-bottom: 1px solid var(--line);
+}
+
+.product-expand-button {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  text-align: left;
+  width: 100%;
+}
+
+.product-expand-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--muted);
+  margin-top: 2px;
+  flex-shrink: 0;
+}
+
+.product-name-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.product-meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.product-row-expanded {
+  background: var(--surface-subtle);
+}
+
+.product-detail-row > td {
+  background: var(--surface-subtle);
+  padding: 0 !important;
+  border-bottom: 1px solid var(--line);
+}
+
+.product-detail-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 16px 20px 20px;
+}
+
+.product-detail-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.product-detail-section h3 {
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.product-retailer-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+  gap: 10px;
+}
+
+.product-retailer-card {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.product-retailer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.product-retailer-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  font-size: 13px;
+  color: var(--ink-secondary);
+}
+
+.product-retailer-stats small {
+  width: 100%;
+}
+
+.product-history-table {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+}
+
 @media (hover: none), (max-width: 780px) {
   .review-shortcuts {
     display: none;

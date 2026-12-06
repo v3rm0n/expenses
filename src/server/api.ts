@@ -69,6 +69,7 @@ import {
   transactionList,
   dateWindow,
 } from "./reporting";
+import { productAnalytics } from "./product-analytics";
 import {
   availableBanks,
   bankingRequest,
@@ -864,6 +865,8 @@ export async function handleApi(
     }
     if (route === "receipts" && method === "GET")
       return json(await receiptPage(params));
+    if (route === "product-analytics" && method === "GET")
+      return json(await productAnalytics(params));
     if (route === "receipts/upload" && method === "POST") {
       const limit = 100 * 1024 * 1024;
       if (Number(request.headers.get("content-length")) > limit)
