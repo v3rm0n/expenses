@@ -498,14 +498,48 @@ describe("spending outlook", () => {
     expect(result.unpaidBills[0].date).toBe("2028-02-29");
     expect(monthTiming("2028-02", "2028-02-29").remainingDays).toBe(0);
   });
-});
+  it("uses annual catch-up pace and reverses progress when contributions are returned", () => {
+    const goal = goalProgress("2026-10", 10000, 120000, -5000, 85000);
+    expect(goal.target).toBe(10000);
+    expect(goal.remaining).toBe(15000);
+    expect(goal.monthlyPercent).toBe(0);
+    const behind = goalProgress("2026-12", 10000, 120000, 10000, 50000);
+    expect(behind.target).toBe(80000);
+    expect(behind.remaining).toBe(70000);
+  });
 
-it("uses annual catch-up pace and reverses progress when contributions are returned", () => {
-  const goal = goalProgress("2026-10", 10000, 120000, -5000, 85000);
-  expect(goal.target).toBe(10000);
-  expect(goal.remaining).toBe(15000);
-  expect(goal.monthlyPercent).toBe(0);
-  const behind = goalProgress("2026-12", 10000, 120000, 10000, 50000);
-  expect(behind.target).toBe(80000);
-  expect(behind.remaining).toBe(70000);
+  it("preserves optional bill match fields without changing outlook math", () => {
+    const base = input();
+    const result = spendingOutlook(
+      input({
+        plan: {
+          ...base.plan,
+          bills: [
+            {
+              id: "auto-paid",
+              name: "StreamBox",
+              amount: 1299,
+              dueDay: 5,
+              status: "paid",
+              categoryId: "subscriptions",
+              matchMerchant: "StreamBox",
+              matchPattern: null,
+            },
+            {
+              id: "still-unpaid",
+              name: "CityFiber",
+              amount: 3500,
+              dueDay: 18,
+              status: "unpaid",
+              categoryId: "utilities",
+              matchMerchant: "CityFiber",
+              matchPattern: "fiber",
+            },
+          ],
+        },
+      }),
+    );
+    expect(result.unpaidBills.map((bill) => bill.id)).toEqual(["still-unpaid"]);
+    expect(result.unpaidTotal).toBe(3500);
+  });
 });

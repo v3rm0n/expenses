@@ -10,11 +10,13 @@ import {
   type PlanCategory,
 } from "../lib/spending-plan";
 import { validDate } from "../lib/money";
+import { matchBillsToTransactions } from "../lib/recurring";
 import { query, transaction } from "./db";
 import { config } from "./config";
 import { contributionTotals, dateWindow, monthlyTrend } from "./reporting";
 import { AppError } from "./errors";
 import { journalVisible, transactionVisible } from "./account-visibility";
+import { monthBillMatchTransactions } from "./recurring";
 
 const amount = z.number().int().min(0).max(1_000_000_000_000);
 const category = z
@@ -67,6 +69,20 @@ export const spendingPlanSchema = z
             dueDay: z.number().int().min(1).max(31),
             status: z.enum(["unpaid", "pending", "paid"]),
             categoryId: category.nullable(),
+            matchMerchant: z
+              .string()
+              .trim()
+              .max(200)
+              .transform((value) => value || null)
+              .nullable()
+              .optional(),
+            matchPattern: z
+              .string()
+              .trim()
+              .max(200)
+              .transform((value) => value || null)
+              .nullable()
+              .optional(),
           })
           .strict(),
       )
@@ -208,6 +224,7 @@ export async function financialOverview(
     categoryRows,
     oneOffRows,
     bankAccounts,
+    matchableTransactions,
   ] = await Promise.all([
     loadSpendingPlan(month, currency),
     query<{ gross_spending: number; refunds: number; income: number }>(
@@ -279,6 +296,7 @@ export async function financialOverview(
     query<AccountBalanceSnapshot>(
       "SELECT source,ignored,currency,balance FROM accounts WHERE source='bank' AND NOT ignored",
     ),
+    monthBillMatchTransactions(month, currency, today),
   ]);
   const totals = totalsRows[0];
   const categories = categoryRows.map((row) => ({
@@ -291,10 +309,33 @@ export async function financialOverview(
     saved.plan.cashBalance === null
       ? syncedCashBalance(bankAccounts, currency)
       : null;
-  const effectivePlan =
-    derivedCash !== null
-      ? { ...saved.plan, cashBalance: derivedCash }
-      : saved.plan;
+  const billMatches = matchBillsToTransactions(
+    saved.plan.bills,
+    matchableTransactions,
+    {
+      currency,
+      month,
+      allowPending: timing.status === "current",
+    },
+  );
+  const billMatchById = new Map(billMatches.map((item) => [item.billId, item]));
+  const effectiveBills = saved.plan.bills.map((bill) => {
+    const match = billMatchById.get(bill.id);
+    if (!match?.autoMatched) return bill;
+    return {
+      ...bill,
+      status: match.effectiveStatus,
+      amount:
+        match.effectiveStatus === "paid" && match.matchedAmount !== null
+          ? match.matchedAmount
+          : bill.amount,
+    };
+  });
+  const effectivePlan: SpendingPlan = {
+    ...saved.plan,
+    cashBalance: derivedCash !== null ? derivedCash : saved.plan.cashBalance,
+    bills: effectiveBills,
+  };
   const input = {
     month,
     today,
@@ -311,6 +352,7 @@ export async function financialOverview(
   return {
     ...input,
     ...saved,
+    billMatches,
     cashBalanceSource:
       saved.plan.cashBalance !== null
         ? "manual"
