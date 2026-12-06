@@ -12,8 +12,14 @@ import { currencyScale, formatMoney } from "../lib/money";
 import { monthLabel } from "../lib/dates";
 import {
   analysisBreakdown,
+  budgetHistorySummary,
   cumulativeCashFlow,
   earnSpendSummary,
+  merchantProfile,
+  transactionsDrillThroughUrl,
+  trendBaseline,
+  yoyComparison,
+  type DeltaMetric,
   type SpendingAnalysis,
   type MonthlyTotals,
 } from "../lib/spending-analysis";
@@ -50,6 +56,7 @@ export function PeriodOverview({
   const [category, setCategory] = useState("");
   const [merchant, setMerchant] = useState("");
   const [merchantLimit, setMerchantLimit] = useState(10);
+  const [compareYoY, setCompareYoY] = useState(false);
   if (!data)
     return (
       <>
@@ -85,10 +92,83 @@ export function PeriodOverview({
   const selectedMerchant = merchantRows.find(
     (row) => row.merchant === merchant,
   );
+  const selectedMerchantProfile = selectedMerchant
+    ? merchantProfile(data, selectedMerchant.merchant, selectedMonth, category)
+    : null;
   const merchantMax = Math.max(
     ...merchantRows.map((row) => Math.abs(row.amount)),
     1,
   );
+  const yoy = yoyComparison(
+    {
+      spending: totals.spending,
+      income: totals.income,
+      netCashFlow: totals.afterContributions,
+      categories: allCategories.map((row) => ({
+        id: row.id,
+        amount: row.amount,
+      })),
+    },
+    data.previousYear,
+  );
+  const monthlyAverageYoY: DeltaMetric | null =
+    yoy.hasPriorData && data.previousYear
+      ? (() => {
+          const currentAvg = Math.round(totals.spending / months);
+          const priorAvg = Math.round(data.previousYear.spending / months);
+          const delta = currentAvg - priorAvg;
+          return {
+            current: currentAvg,
+            prior: priorAvg,
+            delta,
+            percent: priorAvg > 0 ? (delta / priorAvg) * 100 : null,
+          };
+        })()
+      : null;
+  const categoryYoY = (() => {
+    if (!compareYoY || !yoy.hasPriorData) return new Map<string, DeltaMetric>();
+    if (!selectedMonth) return yoy.categories;
+    if (!data.previousYear?.monthlyCategories)
+      return new Map<string, DeltaMetric>();
+    const priorMonthKey = `${Number(selectedMonth.slice(0, 4)) - 1}${selectedMonth.slice(4)}`;
+    const priorMonthCategories = data.previousYear.monthlyCategories.filter(
+      (row) => row.month === priorMonthKey,
+    );
+    return yoyComparison(
+      {
+        spending: 0,
+        income: 0,
+        netCashFlow: 0,
+        categories: breakdown.categories.map((row) => ({
+          id: row.id,
+          amount: row.amount,
+        })),
+      },
+      {
+        spending: 0,
+        income: 0,
+        netCashFlow: 0,
+        activeMonths: 1,
+        categories: priorMonthCategories.map((row) => ({
+          id: row.id,
+          amount: row.amount,
+        })),
+      },
+    ).categories;
+  })();
+  const budgetHistory = budgetHistorySummary(
+    data.months,
+    data.categories,
+    data.budgets ?? [],
+    ctx.state.categories,
+  );
+  const periodTransactionsUrl = transactionsDrillThroughUrl({
+    from: data.from,
+    to: data.to,
+    currency: ctx.currency,
+    selectedMonth,
+    category,
+  });
   const positiveCategories = breakdown.categories.filter(
     (row) => row.amount > 0,
   );
@@ -128,13 +208,32 @@ export function PeriodOverview({
             {months === 1 ? "One calendar month" : `${months} calendar months`}{" "}
             ending in the selected month. The current month may be incomplete.
           </p>
+          {compareYoY && !yoy.hasPriorData && (
+            <p className="analysis-yoy-empty" role="status">
+              No booked activity in the previous year for this period.
+            </p>
+          )}
         </div>
+        <button
+          className="button subtle amount-display-switch"
+          role="switch"
+          aria-checked={compareYoY}
+          onClick={() => setCompareYoY((value) => !value)}
+        >
+          <span className="amount-display-track" aria-hidden="true" />
+          Compare to previous year
+        </button>
       </div>
       <div className="metric-grid">
         <Metric
           label="Net spending"
           value={fmt(totals.spending)}
           caption="Booked expenses minus refunds"
+          delta={
+            compareYoY ? (
+              <YoYDelta metric={yoy.spending} fmt={fmt} invert />
+            ) : null
+          }
           icon={<ArrowUpRight size={16} />}
           featured
         />
@@ -142,6 +241,7 @@ export function PeriodOverview({
           label="Income"
           value={fmt(totals.income)}
           caption={`${fmt(Math.round(totals.income / months))}/mo average · excluding transfers`}
+          delta={compareYoY ? <YoYDelta metric={yoy.income} fmt={fmt} /> : null}
           icon={<ArrowDownLeft size={16} />}
         />
         <Metric
@@ -152,6 +252,11 @@ export function PeriodOverview({
               ? `${totals.spendingRate.toFixed(1)}% of income spent over ${months} ${months === 1 ? "month" : "months"}`
               : `Net spending divided by ${months} ${months === 1 ? "month" : "months"}`
           }
+          delta={
+            compareYoY ? (
+              <YoYDelta metric={monthlyAverageYoY} fmt={fmt} invert />
+            ) : null
+          }
           icon={<CalendarDays size={16} />}
         />
         <Metric
@@ -161,6 +266,9 @@ export function PeriodOverview({
             totals.savingsRate !== null
               ? `${totals.savingsRate.toFixed(1)}% saved before contributions · ${fmt(totals.contributions)} invested & pension`
               : `${fmt(totals.contributions)} net investment & pension contributions included`
+          }
+          delta={
+            compareYoY ? <YoYDelta metric={yoy.netCashFlow} fmt={fmt} /> : null
           }
           icon={<WalletCards size={16} />}
         />
@@ -237,9 +345,14 @@ export function PeriodOverview({
             Reset filters
           </button>
         )}
-        <span className="muted small" role="status">
-          {periodLabel} · {categoryName}
-        </span>
+        <div className="analysis-filter-actions">
+          <span className="muted small" role="status">
+            {periodLabel} · {categoryName}
+          </span>
+          <TextLink onClick={() => ctx.navigate(periodTransactionsUrl)}>
+            View transactions
+          </TextLink>
+        </div>
       </div>
       <div className="analysis-grid">
         <section className="panel analysis-category-panel">
@@ -302,29 +415,35 @@ export function PeriodOverview({
                 </div>
               </div>
               <div className="analysis-category-list">
-                {breakdown.categories.map((row) => (
-                  <button
-                    key={row.id}
-                    className={category === row.id ? "selected" : ""}
-                    aria-pressed={category === row.id}
-                    onClick={() => selectCategory(row.id)}
-                  >
-                    <span className="analysis-category-name">
-                      <i style={{ background: row.color }} />
-                      {row.name}
-                    </span>
-                    <span>
-                      <strong>{fmt(row.amount)}</strong>
-                      <small>
-                        {row.amount > 0
-                          ? `${((row.amount / positiveTotal) * 100).toFixed(1)}%`
-                          : row.amount < 0
-                            ? "Net refunds"
-                            : "Fully refunded"}
-                      </small>
-                    </span>
-                  </button>
-                ))}
+                {breakdown.categories.map((row) => {
+                  const catDelta = categoryYoY.get(row.id);
+                  return (
+                    <button
+                      key={row.id}
+                      className={category === row.id ? "selected" : ""}
+                      aria-pressed={category === row.id}
+                      onClick={() => selectCategory(row.id)}
+                    >
+                      <span className="analysis-category-name">
+                        <i style={{ background: row.color }} />
+                        {row.name}
+                      </span>
+                      <span>
+                        <strong>{fmt(row.amount)}</strong>
+                        <small>
+                          {row.amount > 0
+                            ? `${((row.amount / positiveTotal) * 100).toFixed(1)}%`
+                            : row.amount < 0
+                              ? "Net refunds"
+                              : "Fully refunded"}
+                          {catDelta && (
+                            <CategoryYoYBadge metric={catDelta} fmt={fmt} />
+                          )}
+                        </small>
+                      </span>
+                    </button>
+                  );
+                })}
               </div>
               {breakdown.categories.some((row) => row.amount < 0) && (
                 <div className="analysis-note">
@@ -393,38 +512,77 @@ export function PeriodOverview({
                     </span>
                   </button>
                 ))}
-              {selectedMerchant && (
+              {selectedMerchantProfile && (
                 <div className="analysis-merchant-detail" role="status">
-                  <strong>
-                    {selectedMerchant.merchant || "Unknown merchant"}
-                  </strong>
-                  <p>
-                    {fmt(selectedMerchant.amount)} net spending · {periodLabel}{" "}
-                    · {categoryName}
-                  </p>
+                  <div className="analysis-merchant-detail-head">
+                    <div>
+                      <strong>
+                        {selectedMerchantProfile.merchant || "Unknown merchant"}
+                      </strong>
+                      <p>
+                        {periodLabel} · {categoryName}
+                      </p>
+                    </div>
+                    <TextLink
+                      onClick={() =>
+                        ctx.navigate(
+                          transactionsDrillThroughUrl({
+                            from: data.from,
+                            to: data.to,
+                            currency: ctx.currency,
+                            selectedMonth,
+                            category,
+                            merchant: selectedMerchantProfile.merchant,
+                          }),
+                        )
+                      }
+                    >
+                      View transactions
+                    </TextLink>
+                  </div>
+                  <div className="analysis-merchant-stats">
+                    <div>
+                      <span>Net spending</span>
+                      <strong>{fmt(selectedMerchantProfile.totalSpend)}</strong>
+                    </div>
+                    <div>
+                      <span>Transactions</span>
+                      <strong>
+                        {selectedMerchantProfile.transactionCount}
+                      </strong>
+                    </div>
+                    <div>
+                      <span>Avg purchase</span>
+                      <strong>
+                        {selectedMerchantProfile.averagePurchase !== null
+                          ? fmt(selectedMerchantProfile.averagePurchase)
+                          : "—"}
+                      </strong>
+                    </div>
+                    <div>
+                      <span>Active months</span>
+                      <strong>
+                        {selectedMerchantProfile.activeMonths}/
+                        {selectedMerchantProfile.totalMonths}
+                      </strong>
+                    </div>
+                  </div>
                   <div className="analysis-merchant-months">
-                    {data.months.map((point) => {
-                      const amount = data.merchants.reduce(
-                        (sum, row) =>
-                          sum +
-                          (row.merchant === merchant &&
-                          row.month === point.month &&
-                          (!category || row.category_id === category)
-                            ? row.amount
-                            : 0),
-                        0,
-                      );
-                      return (
-                        <button
-                          key={point.month}
-                          onClick={() => selectMonth(point.month)}
-                          aria-pressed={selectedMonth === point.month}
-                        >
-                          <small>{monthLabel(point.month, true)}</small>
-                          <strong>{fmt(amount)}</strong>
-                        </button>
-                      );
-                    })}
+                    {selectedMerchantProfile.monthly.map((entry) => (
+                      <button
+                        key={entry.month}
+                        onClick={() => selectMonth(entry.month)}
+                        aria-pressed={selectedMonth === entry.month}
+                      >
+                        <small>{monthLabel(entry.month, true)}</small>
+                        <strong>{fmt(entry.amount)}</strong>
+                        {entry.count > 0 && (
+                          <span className="analysis-merchant-month-count">
+                            {entry.count} {entry.count === 1 ? "tx" : "tx"}
+                          </span>
+                        )}
+                      </button>
+                    ))}
                   </div>
                 </div>
               )}
@@ -440,7 +598,7 @@ export function PeriodOverview({
       <section className="panel">
         <SectionTitle
           title="Category spending over time"
-          description={`${categoryName} · net spending each month. Select a category above to follow its trend.`}
+          description={`${categoryName} · net spending each month with period average and median baselines. Select a category above to follow its trend.`}
         />
         <CategoryTrend
           points={breakdown.categoryTrend}
@@ -450,6 +608,117 @@ export function PeriodOverview({
           selected={selectedMonth}
           onSelect={selectMonth}
         />
+      </section>
+      <section className="panel analysis-budget-panel">
+        <SectionTitle
+          title="Budget vs. actual history"
+          description="Saved monthly category budgets compared against actual booked spending across the selected period."
+          action={
+            <TextLink onClick={() => ctx.navigate("/goals")}>
+              Manage budgets
+            </TextLink>
+          }
+        />
+        {budgetHistory.hasBudgets ? (
+          <div className="analysis-budget-body">
+            <div className="analysis-budget-summary">
+              <div>
+                <span>Budgeted</span>
+                <strong>{fmt(budgetHistory.totals.totalBudget)}</strong>
+              </div>
+              <div>
+                <span>Actual</span>
+                <strong>{fmt(budgetHistory.totals.totalActual)}</strong>
+              </div>
+              <div>
+                <span>Variance</span>
+                <strong
+                  className={
+                    budgetHistory.totals.totalVariance < 0
+                      ? "negative"
+                      : "positive"
+                  }
+                >
+                  {formatSignedAmount(budgetHistory.totals.totalVariance, fmt)}
+                </strong>
+              </div>
+              <div>
+                <span>Adherence</span>
+                <strong>
+                  {budgetHistory.totals.withinBudgetCells}/
+                  {budgetHistory.totals.budgetedCells} on track
+                </strong>
+                <small>
+                  {budgetHistory.totals.monthsWithinBudget}/
+                  {budgetHistory.totals.budgetedMonths} months within total
+                  budget
+                </small>
+              </div>
+            </div>
+            <div className="table-scroll">
+              <table className="analysis-budget-table">
+                <thead>
+                  <tr>
+                    <th>Category</th>
+                    {data.months.map((point) => (
+                      <th key={point.month}>{monthLabel(point.month, true)}</th>
+                    ))}
+                    <th>On track</th>
+                    <th>Variance</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {budgetHistory.categories.map((row) => (
+                    <tr key={row.id}>
+                      <td>
+                        <button
+                          className="analysis-budget-category"
+                          onClick={() => selectCategory(row.id)}
+                          aria-pressed={category === row.id}
+                        >
+                          <i style={{ background: row.color }} />
+                          <span>{row.name}</span>
+                        </button>
+                      </td>
+                      {row.months.map((cell) => (
+                        <td
+                          key={cell.month}
+                          className={`analysis-budget-cell ${cell.status}`}
+                        >
+                          {cell.budget !== null ? (
+                            <>
+                              <strong>{fmt(cell.actual)}</strong>
+                              <small>/ {fmt(cell.budget)}</small>
+                            </>
+                          ) : (
+                            <span className="muted">—</span>
+                          )}
+                        </td>
+                      ))}
+                      <td className="analysis-budget-adherence">
+                        {row.withinBudgetMonths}/{row.budgetedMonths}
+                      </td>
+                      <td
+                        className={`analysis-budget-variance ${row.totalVariance < 0 ? "negative" : "positive"}`}
+                      >
+                        {formatSignedAmount(row.totalVariance, fmt)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        ) : (
+          <Empty
+            title="No saved category budgets in this period"
+            text="Set monthly category limits in Goals to track budget adherence over time."
+          >
+            <TextLink onClick={() => ctx.navigate("/goals")}>
+              Set category limits in Goals
+            </TextLink>
+          </Empty>
+        )}
       </section>
     </div>
   );
@@ -579,16 +848,68 @@ export function ContributionHistory({
   );
 }
 
+function formatSignedAmount(value: number, fmt: (amount: number) => string) {
+  return value > 0 ? `+${fmt(value)}` : fmt(value);
+}
+
+function YoYDelta({
+  metric,
+  fmt,
+  invert = false,
+}: {
+  metric: DeltaMetric | null;
+  fmt: (amount: number) => string;
+  invert?: boolean;
+}) {
+  if (!metric) return null;
+  const tone =
+    metric.delta === 0
+      ? "neutral"
+      : (invert ? metric.delta < 0 : metric.delta > 0)
+        ? "positive"
+        : "negative";
+  const pct =
+    metric.percent !== null
+      ? ` (${metric.percent > 0 ? "+" : ""}${metric.percent.toFixed(1)}%)`
+      : "";
+  return (
+    <div className={`analysis-yoy-delta ${tone}`}>
+      {formatSignedAmount(metric.delta, fmt)}
+      {pct} vs prior year
+    </div>
+  );
+}
+
+function CategoryYoYBadge({
+  metric,
+  fmt,
+}: {
+  metric: DeltaMetric;
+  fmt: (amount: number) => string;
+}) {
+  const tone =
+    metric.delta === 0 ? "neutral" : metric.delta < 0 ? "positive" : "negative";
+  const text =
+    metric.percent !== null
+      ? `${metric.percent > 0 ? "+" : ""}${metric.percent.toFixed(1)}% YoY`
+      : metric.prior === 0 && metric.current > 0
+        ? "New YoY"
+        : `${formatSignedAmount(metric.delta, fmt)} YoY`;
+  return <span className={`analysis-yoy-pill ${tone}`}>{text}</span>;
+}
+
 function Metric({
   label,
   value,
   caption,
+  delta,
   icon,
   featured = false,
 }: {
   label: string;
   value: string;
   caption: string;
+  delta?: React.ReactNode;
   icon: React.ReactNode;
   featured?: boolean;
 }) {
@@ -599,6 +920,7 @@ function Metric({
         <span>{icon}</span>
       </div>
       <div className="metric-value">{value}</div>
+      {delta}
       <div className="metric-caption">{caption}</div>
     </div>
   );
@@ -952,15 +1274,59 @@ function CategoryTrend({
 }) {
   const fmt = formatAmount ?? ((value: number) => formatMoney(value, currency));
   const [hover, setHover] = useState("");
-  const scale = chartScale(points.map((point) => point.amount));
+  const baseline = trendBaseline(points);
+  const width = chartWidth(points.length);
+  const scale = chartScale([
+    ...points.map((point) => point.amount),
+    baseline.average,
+    baseline.median,
+  ]);
   const detail = points.find((point) => point.month === (hover || selected));
+  const showBaselines =
+    points.length > 1 && (baseline.average !== 0 || baseline.median !== 0);
+  const avgY = scale.y(baseline.average);
+  const medY = scale.y(baseline.median);
+  const linesClose = Math.abs(avgY - medY) < 14;
+  const avgLabelY = linesClose
+    ? avgY <= medY
+      ? avgY - 4
+      : avgY + 11
+    : avgY - 4;
+  const medLabelY = linesClose
+    ? medY < avgY
+      ? medY - 4
+      : medY + 11
+    : medY - 4;
   return (
     <div className="analysis-chart-body">
+      {points.length > 0 && (
+        <div
+          className="analysis-baseline-legend"
+          aria-label="Trend baseline statistics"
+        >
+          <span>
+            <i className="analysis-baseline-swatch average" />
+            Average <strong>{fmt(baseline.average)}</strong>/mo
+          </span>
+          <span>
+            <i className="analysis-baseline-swatch median" />
+            Median <strong>{fmt(baseline.median)}</strong>/mo
+          </span>
+          {baseline.activeMonths > 0 &&
+            baseline.activeMonths < baseline.totalMonths && (
+              <span className="muted">
+                Active months ({baseline.activeMonths}/{baseline.totalMonths}):
+                avg {fmt(baseline.activeAverage)} · median{" "}
+                {fmt(baseline.activeMedian)}
+              </span>
+            )}
+        </div>
+      )}
       <svg
         className="analysis-chart"
-        viewBox={`0 0 ${chartWidth(points.length)} 250`}
+        viewBox={`0 0 ${width} 250`}
         style={{
-          minWidth: points.length > 6 ? chartWidth(points.length) : undefined,
+          minWidth: points.length > 6 ? width : undefined,
         }}
         aria-label="Monthly category spending trend"
       >
@@ -968,8 +1334,50 @@ function CategoryTrend({
           scale={scale}
           currency={currency}
           formatAmount={formatAmount}
-          width={chartWidth(points.length)}
+          width={width}
         />
+        {showBaselines && (
+          <g pointerEvents="none" aria-hidden="true">
+            <line
+              x1="100"
+              x2={width - 20}
+              y1={avgY}
+              y2={avgY}
+              stroke="var(--ink-secondary)"
+              strokeOpacity="0.6"
+              strokeWidth="1.5"
+              strokeDasharray="6 4"
+              vectorEffect="non-scaling-stroke"
+            />
+            <text
+              x={width - 24}
+              y={avgLabelY}
+              textAnchor="end"
+              className="analysis-baseline-label average"
+            >
+              Avg {fmt(baseline.average)}
+            </text>
+            <line
+              x1="100"
+              x2={width - 20}
+              y1={medY}
+              y2={medY}
+              stroke="var(--amber)"
+              strokeOpacity="0.85"
+              strokeWidth="1.75"
+              strokeDasharray="2 4"
+              vectorEffect="non-scaling-stroke"
+            />
+            <text
+              x={width - 24}
+              y={medLabelY}
+              textAnchor="end"
+              className="analysis-baseline-label median"
+            >
+              Median {fmt(baseline.median)}
+            </text>
+          </g>
+        )}
         <polyline
           fill="none"
           stroke={color}
@@ -1027,6 +1435,12 @@ function CategoryTrend({
           <>
             <strong>{monthLabel(detail.month)}</strong>
             <span>Net spending {fmt(detail.amount)}</span>
+            {showBaselines && (
+              <span>
+                vs avg{" "}
+                {formatSignedAmount(detail.amount - baseline.average, fmt)}
+              </span>
+            )}
           </>
         ) : (
           <span>

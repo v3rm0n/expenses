@@ -1703,7 +1703,7 @@ test("spending analysis supports one to twelve months, cumulative net cash flow 
   ).json();
   expect(six.net_cash_flow).toBe(1950);
   expect(six.receipt_required_count).toBe(3);
-  for (const months of ["0", "13", "1.5", "invalid"])
+  for (const months of ["0", "25", "1.5", "invalid"])
     expect(
       (
         await page.request.get(

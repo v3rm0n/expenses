@@ -430,18 +430,32 @@ export async function handleApi(
             month: "2-digit",
           }).format(new Date()),
         currency = currencyInput.parse(params.get("currency") || "EUR");
+      if (route === "overview")
+        return json(
+          await overview(
+            month,
+            currency,
+            params.has("months") ? Number(params.get("months")) : 1,
+          ),
+        );
+      const fromParam = params.get("from"),
+        toParam = params.get("to");
+      if (fromParam || toParam) {
+        if (!fromParam || !toParam)
+          throw new AppError("Provide both from and to months (YYYY-MM).");
+        dateWindow(fromParam);
+        dateWindow(toParam);
+        const [fromY, fromM] = fromParam.split("-").map(Number);
+        const [toY, toM] = toParam.split("-").map(Number);
+        const span = (toY - fromY) * 12 + (toM - fromM) + 1;
+        return json(await spendingAnalysis(toParam, currency, span));
+      }
       return json(
-        await (route === "overview"
-          ? overview(
-              month,
-              currency,
-              params.has("months") ? Number(params.get("months")) : 1,
-            )
-          : spendingAnalysis(
-              month,
-              currency,
-              params.has("months") ? Number(params.get("months")) : 6,
-            )),
+        await spendingAnalysis(
+          month,
+          currency,
+          params.has("months") ? Number(params.get("months")) : 6,
+        ),
       );
     }
     if (route === "transactions" && method === "GET")

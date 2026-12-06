@@ -79,7 +79,7 @@ export default function ExpenseApp() {
   const [periodMonths, setPeriodMonths] = useState(
     Number.isInteger(requestedMonths) &&
       requestedMonths >= 1 &&
-      requestedMonths <= 12
+      requestedMonths <= 24
       ? requestedMonths
       : 6,
   );
@@ -149,7 +149,7 @@ export default function ExpenseApp() {
       !search.has("months") &&
       Number.isInteger(period) &&
       period >= 1 &&
-      period <= 12
+      period <= 24
     )
       setPeriodMonths(period);
   }, []);
@@ -166,7 +166,7 @@ export default function ExpenseApp() {
       search.has("months") &&
       Number.isInteger(period) &&
       period >= 1 &&
-      period <= 12
+      period <= 24
     ) {
       setPeriodMonths(period);
       window.localStorage.setItem("expenses_period_months", String(period));
@@ -407,17 +407,37 @@ export default function ExpenseApp() {
                         updateQuery({ months: e.target.value });
                       }}
                     >
-                      {Array.from({ length: 12 }, (_, i) => i + 1).map(
-                        (count) => (
+                      {[
+                        ...new Set([
+                          1,
+                          2,
+                          3,
+                          4,
+                          5,
+                          6,
+                          7,
+                          8,
+                          9,
+                          10,
+                          11,
+                          12,
+                          18,
+                          24,
+                          periodMonths,
+                        ]),
+                      ]
+                        .sort((a, b) => a - b)
+                        .map((count) => (
                           <option key={count} value={count}>
                             {count === 1
                               ? "1 month"
                               : count === 12
                                 ? "1 year"
-                                : `${count} months`}
+                                : count === 24
+                                  ? "2 years"
+                                  : `${count} months`}
                           </option>
-                        ),
-                      )}
+                        ))}
                     </select>
                   )}
 
