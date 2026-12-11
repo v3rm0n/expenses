@@ -26,6 +26,7 @@
     "lidl:connect": "tsx scripts/lidl-connect.ts"
   },
   "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
     "@napi-rs/canvas": "^1.0.10",
     "dotenv": "^17.2.0",
     "html-to-text": "^9.0.5",

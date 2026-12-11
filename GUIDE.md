@@ -6,6 +6,7 @@ Setup, integrations, receipt handling, reporting, and maintenance for Personal e
 
 - [Getting started](#getting-started)
 - [Running with Docker](#running-with-docker)
+- [MCP access](#mcp-access)
 - [Tailscale access](#tailscale-access)
 - [Reverse proxy and bank connection](#reverse-proxy-and-bank-connection)
 - [Investment and pension contributions](#investment-and-pension-contributions)
@@ -88,6 +89,38 @@ EXPENSES_IMAGE=expenses:local docker compose --env-file .env.local -f compose.ya
 ```
 
 The [publishing workflow](.github/workflows/container.yml) runs on every push to `main` and can also be started manually from GitHub Actions. It uses the repository's `GITHUB_TOKEN` with package write permission; no registry password needs to be added to repository secrets. Build inputs exclude local environment files, signing keys, documents, backups, and Git history.
+
+## MCP access
+
+Set `EXPENSES_MCP_TOKEN` in `.env.local` for read-only access or `EXPENSES_MCP_WRITE_TOKEN` for owner access. Generate a separate secret for each with `openssl rand -hex 32`. Restart the app after changing its environment. With Docker, recreate the app container. Leaving both values empty disables the endpoint.
+
+Configure your MCP client to use [Streamable HTTP](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports#streamable-http) at `http://127.0.0.1:4317/api/mcp` with `Authorization: Bearer <token>`. Use your client's secret store or environment-variable support. For a remote installation, connect through a private SSH tunnel or an HTTPS proxy that forwards the authorization header. A proxy that requires interactive sign-in needs a separate way to authenticate the MCP client.
+
+| Tool                    | What it returns                                                                                                        |
+| ----------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| `list_transactions`     | Paginated transactions with date, search, currency, category, kind, and booking-status filters.                        |
+| `get_spending_overview` | Booked spending, income, net cash flow, category totals, top merchants, and trends for 1 to 24 months in one currency. |
+| `list_receipts`         | Paginated receipt summaries searchable by date, retailer, merchant, and receipt item.                                  |
+| `get_receipt`           | Purchase details and itemized amounts for a receipt ID from `list_receipts`.                                           |
+
+An owner token enables the full tool catalog. This covers cash transactions, classification and rules, receipt uploads and corrections, payment linking, journals, budgets, recurring charges, bank and Lidl imports, CSV and document downloads, backups, and owner settings. MCP uses the same server-side validation as the UI. Tools expose their input schemas through `tools/list`. For example, create a cash payment with `create_cash_transaction` and arguments like these:
+
+```json
+{
+  "body": {
+    "merchant": "Example shop",
+    "date": "2026-10-10",
+    "amount": "12.50",
+    "currency": "EUR",
+    "category": "groceries",
+    "idempotencyKey": "b1d597a2-7f2c-4c33-9dad-4ee7a476fabc"
+  }
+}
+```
+
+Report amounts use integer minor units. For example, `1250` in EUR is €12.50. Most writes take major currency units as decimal strings. The spending plan takes integer minor units. Use a fresh idempotency key for each new cash transaction or manual journal, and reuse it if retrying the same creation. `upload_receipts` takes base64-encoded files with their original filenames. Download tools return embedded resources.
+
+Bank consent starts with `connect_bank`. Open the returned address in a browser signed into Expenses to finish consent with the bank. Amazon invoice files can be collected through Amazon’s browser flow and sent to `upload_receipts`. The MCP bearer token is the client's sign-in credential. Browser account setup, sign-in, and sign-out are separate from that token. To revoke either MCP credential, clear or replace it and reload the app's environment.
 
 ## Tailscale access
 

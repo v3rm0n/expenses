@@ -362,7 +362,7 @@ export async function transactionList(params: URLSearchParams, db: DB = pool) {
     `SELECT t.id,t.account_id,t.amount,t.currency,t.kind,t.status,t.booked_at,t.merchant,merchant_name(t.merchant) AS merchant_group,t.description,t.manual,t.note,t.receipt_not_required,COALESCE(NULLIF(a.nickname,''),a.name) AS account_name,a.source,
     coalesce((SELECT jsonb_agg(jsonb_build_object('category_id',al.category_id,'name',c.name,'color',c.color,'amount',al.amount,'source',al.source)) FROM allocations al JOIN categories c ON c.id=al.category_id WHERE al.transaction_id=t.id),'[]') AS allocations,
     (SELECT count(*)::int FROM receipt_payments p WHERE p.transaction_id=t.id) AS receipt_count FROM transactions t JOIN accounts a ON a.id=t.account_id
-    WHERE ${where} ORDER BY t.booked_at DESC,t.created_at DESC LIMIT $${values.length + 1} OFFSET $${values.length + 2}`,
+    WHERE ${where} ORDER BY t.booked_at DESC,t.created_at DESC,t.id DESC LIMIT $${values.length + 1} OFFSET $${values.length + 2}`,
     [...values, limit, (page - 1) * limit],
     db,
   );

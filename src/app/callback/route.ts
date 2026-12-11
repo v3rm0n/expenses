@@ -3,7 +3,8 @@ import { requireOwner } from "@/server/auth";
 import { completeBankAuthorization } from "@/server/banking";
 import { migrate } from "@/server/db";
 import { config } from "@/server/config";
-import { publicError } from "@/server/errors";
+import { AppError, publicError } from "@/server/errors";
+import { mcpWriteSession } from "@/server/mcp-auth";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export async function GET(request: NextRequest) {
@@ -12,10 +13,18 @@ export async function GET(request: NextRequest) {
     await migrate();
     const owner = await requireOwner(),
       params = request.nextUrl.searchParams;
+    const state = params.get("state") || "";
+    const sessionHash = /^mcp_[\w-]{43}$/.test(state)
+      ? mcpWriteSession()
+      : owner.token_hash;
+    if (!sessionHash)
+      throw new AppError(
+        "This bank authorization has expired. Start a new connection.",
+      );
     await completeBankAuthorization(
-      params.get("state") || "",
+      state,
       params.get("code") || "",
-      owner.token_hash,
+      sessionHash,
       params.get("error") || undefined,
     );
     target.searchParams.set("connected", "true");

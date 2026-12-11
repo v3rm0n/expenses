@@ -44,7 +44,6 @@ import {
   generalLedger,
   financialStatements,
 } from "./bookkeeping";
-import { ACCOUNT_TYPES } from "../lib/accounting";
 import {
   addSession,
   assertOrigin,
@@ -95,12 +94,7 @@ import {
   reclassify,
   replaceAllocations,
 } from "./ledger";
-import {
-  currencyScale,
-  decimalMoney,
-  parseMoney,
-  validDate,
-} from "../lib/money";
+import { decimalMoney, parseMoney, validDate } from "../lib/money";
 import {
   matchingRule,
   contributionCategory,
@@ -125,126 +119,105 @@ import {
   saveBackupSchedule,
 } from "./backup";
 import { recurringCharges, setRecurringDismissed } from "./recurring";
+import { apiInputs, currencyInput, dateInput } from "./api-inputs";
 
-const identifier = z.string().regex(/^[\w-]{1,100}$/);
 const uuid = (value: string) => z.uuid().parse(value);
+export const MAX_RECEIPT_UPLOAD_SIZE = 100 * 1024 * 1024;
 const json = (value: unknown, status = 200) =>
   NextResponse.json(value, {
     status,
     headers: { "Cache-Control": "private, no-store" },
   });
-const moneyInput = z.union([z.string().max(40), z.number()]);
-const currencyInput = z
-  .string()
-  .regex(/^[A-Z]{3}$/)
-  .refine((value) => {
-    try {
-      currencyScale(value);
-      return true;
-    } catch {
-      return false;
-    }
-  }, "Enter a currency code such as EUR.");
-const dateInput = z.string().refine((value) => {
-  try {
-    validDate(value);
-    return true;
-  } catch {
-    return false;
-  }
-}, "Enter a valid date.");
-const receiptItemInput = z.object({
-  description: z.string().trim().min(1).max(300),
-  amount: moneyInput,
-  category_id: identifier,
-  quantity: z.string().max(40).nullable().optional(),
-  unit: z.string().max(30).nullable().optional(),
-});
-const manualJournalInput = z.object({
-  currency: currencyInput,
-  date: dateInput,
-  description: z.string().trim().min(1).max(300),
-  reference: z.string().trim().max(100).default(""),
-  notes: z.string().trim().max(4000).default(""),
-  postings: z
-    .array(
-      z
-        .object({
-          accountId: z.uuid(),
-          debit: moneyInput.default("0"),
-          credit: moneyInput.default("0"),
-          memo: z.string().trim().max(500).default(""),
-        })
-        .strict(),
-    )
-    .min(2)
-    .max(100),
-});
+export function handleApi(request: NextRequest, segments: string[]) {
+  return dispatchApi(request, segments);
+}
 
-export async function handleApi(
+export function handleMcpApi(
   request: NextRequest,
   segments: string[],
-): Promise<NextResponse> {
+  sessionHash: string,
+) {
+  return dispatchApi(request, segments, { sessionHash });
+}
+
+async function handlePublicApi(request: NextRequest, route: string) {
+  const method = request.method;
+  if (route === "health" && method === "GET") {
+    await query("SELECT 1");
+    return json({ ok: true });
+  }
+  if (route === "inbound/email" && method === "POST") {
+    const token =
+      request.headers.get("authorization")?.replace(/^Bearer /, "") || "";
+    if (
+      !config.inboundToken ||
+      !token ||
+      !equalSecret(token, config.inboundToken)
+    )
+      throw new AppError("Invalid email receiver token.", 401);
+    if (Number(request.headers.get("content-length")) > MAX_EMAIL_SIZE)
+      throw new AppError("Email exceeds the 20 MB limit.", 413);
+    return json(
+      await receiveEmail(await boundedBody(request, MAX_EMAIL_SIZE)),
+      202,
+    );
+  }
+  if (route === "auth/status" && method === "GET") {
+    const exists = (await query("SELECT 1 FROM owner")).length > 0;
+    const owner = await sessionOwner();
+    return json({
+      needsSetup: !exists,
+      authenticated: Boolean(owner),
+      name: owner?.name || null,
+    });
+  }
+  if (method !== "GET") assertOrigin(request);
+  if (route === "auth/setup" && method === "POST") {
+    const input = z
+      .object({ name: z.string(), password: z.string(), token: z.string() })
+      .parse(await boundedJson(request));
+    await withLoginLimit(request, () =>
+      createOwner(input.name, input.password, input.token),
+    );
+    const response = json({ ok: true });
+    await addSession(response, request);
+    return response;
+  }
+  if (route === "auth/login" && method === "POST") {
+    const input = z
+      .object({ password: z.string() })
+      .parse(await boundedJson(request));
+    await withLoginLimit(request, () => login(input.password));
+    const response = json({ ok: true });
+    await addSession(response, request);
+    return response;
+  }
+}
+
+function dispatchApi(
+  request: NextRequest,
+  segments: string[],
+  mcp?: { sessionHash: string },
+) {
   const route = segments.join("/"),
     method = request.method,
     params = request.nextUrl.searchParams;
-  try {
+  return apiResponse(async () => {
     await migrate();
-    if (route === "health" && method === "GET") {
-      await query("SELECT 1");
-      return json({ ok: true });
-    }
-    if (route === "inbound/email" && method === "POST") {
-      const token =
-        request.headers.get("authorization")?.replace(/^Bearer /, "") || "";
-      if (
-        !config.inboundToken ||
-        !token ||
-        !equalSecret(token, config.inboundToken)
-      )
-        throw new AppError("Invalid email receiver token.", 401);
-      if (Number(request.headers.get("content-length")) > MAX_EMAIL_SIZE)
-        throw new AppError("Email exceeds the 20 MB limit.", 413);
-      return json(
-        await receiveEmail(await boundedBody(request, MAX_EMAIL_SIZE)),
-        202,
-      );
-    }
-    if (route === "auth/status" && method === "GET") {
-      const exists = (await query("SELECT 1 FROM owner")).length > 0;
-      const owner = await sessionOwner();
-      return json({
-        needsSetup: !exists,
-        authenticated: Boolean(owner),
-        name: owner?.name || null,
-      });
-    }
-    if (method !== "GET") assertOrigin(request);
-    if (route === "auth/setup" && method === "POST") {
-      const input = z
-        .object({ name: z.string(), password: z.string(), token: z.string() })
-        .parse(await boundedJson(request));
-      await withLoginLimit(request, () =>
-        createOwner(input.name, input.password, input.token),
-      );
-      const response = json({ ok: true });
-      await addSession(response, request);
-      return response;
-    }
-    if (route === "auth/login" && method === "POST") {
-      const input = z
-        .object({ password: z.string() })
-        .parse(await boundedJson(request));
-      await withLoginLimit(request, () => login(input.password));
-      const response = json({ ok: true });
-      await addSession(response, request);
-      return response;
-    }
-    const owner = await requireOwner();
-    if (route === "auth/logout" && method === "POST") {
-      const response = json({ ok: true });
-      await logout(response);
-      return response;
+    let sessionHash: string;
+    if (mcp) {
+      if (!(await query("SELECT 1 FROM owner WHERE id=1")).length)
+        throw new AppError("Set up the Expenses owner account first.", 403);
+      sessionHash = mcp.sessionHash;
+    } else {
+      const publicResponse = await handlePublicApi(request, route);
+      if (publicResponse) return publicResponse;
+      sessionHash = (await requireOwner()).token_hash;
+      if (route === "auth/logout" && method === "POST") {
+        const response = json({ ok: true });
+        await logout(response);
+        return response;
+      }
     }
     if (route === "state" && method === "GET")
       return json(await applicationState());
@@ -272,14 +245,7 @@ export async function handleApi(
       );
     }
     if (route === "spending-plan" && method === "POST") {
-      const input = z
-        .object({
-          month: z.string(),
-          currency: currencyInput,
-          plan: z.unknown(),
-        })
-        .strict()
-        .parse(await request.json());
+      const input = apiInputs.spendingPlan.parse(await request.json());
       return json(
         await saveSpendingPlan(input.month, input.currency, input.plan),
       );
@@ -296,29 +262,12 @@ export async function handleApi(
       return json(await recurringCharges(currency, month));
     }
     if (route === "recurring/dismiss" && method === "POST") {
-      const input = z
-        .object({
-          key: z.string().trim().min(1).max(200),
-          dismissed: z.boolean(),
-        })
-        .strict()
-        .parse(await request.json());
+      const input = apiInputs.recurringDismiss.parse(await request.json());
       const result = await setRecurringDismissed(input.key, input.dismissed);
       return json({ ok: true, ...result });
     }
     if (route === "accounting/accounts" && method === "POST") {
-      const input = z
-        .object({
-          code: z
-            .string()
-            .trim()
-            .regex(/^[A-Za-z0-9._-]{1,40}$/),
-          name: z.string().trim().min(1).max(200),
-          type: z.enum(ACCOUNT_TYPES),
-          currency: currencyInput,
-        })
-        .strict()
-        .parse(await request.json());
+      const input = apiInputs.accountingAccount.parse(await request.json());
       return json(await createAccountingAccount(input), 201);
     }
     if (route === "accounting/journals" && method === "GET")
@@ -344,10 +293,7 @@ export async function handleApi(
         }),
       );
     if (route === "accounting/journals" && method === "POST") {
-      const input = manualJournalInput
-        .extend({ idempotencyKey: z.uuid() })
-        .strict()
-        .parse(await request.json());
+      const input = apiInputs.journalCreate.parse(await request.json());
       return json(await createManualJournal(input, input.idempotencyKey), 201);
     }
     if (
@@ -358,17 +304,11 @@ export async function handleApi(
       const id = uuid(segments[2]);
       if (method === "GET") return json(await journalDetail(id));
       if (method === "POST") {
-        const input = manualJournalInput
-          .extend({ version: z.number().int().positive() })
-          .strict()
-          .parse(await request.json());
+        const input = apiInputs.journalUpdate.parse(await request.json());
         return json(await updateManualJournal(id, input, input.version));
       }
       if (method === "DELETE") {
-        const input = z
-          .object({ version: z.number().int().positive() })
-          .strict()
-          .parse(await request.json());
+        const input = apiInputs.journalDelete.parse(await request.json());
         return json(await deleteManualJournal(id, input.version));
       }
     }
@@ -411,10 +351,7 @@ export async function handleApi(
     )
       return json(await transactionJournal(uuid(segments[2])));
     if (route === "accounting/opening-balance" && method === "POST") {
-      const input = z
-        .object({ accountId: z.uuid(), amount: moneyInput, date: dateInput })
-        .strict()
-        .parse(await request.json());
+      const input = apiInputs.openingBalance.parse(await request.json());
       const [account] = await query(
         "SELECT currency FROM ledger_accounts WHERE id=$1",
         [input.accountId],
@@ -435,9 +372,7 @@ export async function handleApi(
       method === "POST"
     ) {
       const id = uuid(segments[1]);
-      const input = z
-        .object({ ignored: z.boolean() })
-        .parse(await request.json());
+      const input = apiInputs.accountIgnore.parse(await request.json());
       const [account] = await query(
         "UPDATE accounts SET ignored=$2 WHERE id=$1 AND source='bank' RETURNING id,ignored",
         [id, input.ignored],
@@ -451,9 +386,7 @@ export async function handleApi(
       method === "POST"
     ) {
       const id = uuid(segments[1]);
-      const input = z
-        .object({ nickname: z.string().trim().max(100).nullable() })
-        .parse(await request.json());
+      const input = apiInputs.accountNickname.parse(await request.json());
       const [account] = await query(
         "UPDATE accounts SET nickname=$2 WHERE id=$1 RETURNING id,name,nickname",
         [id, input.nickname || null],
@@ -501,18 +434,7 @@ export async function handleApi(
     if (route === "transactions" && method === "GET")
       return json(await transactionList(params));
     if (route === "transactions" && method === "POST") {
-      const input = z
-        .object({
-          merchant: z.string().trim().min(1).max(200),
-          description: z.string().max(1000).default(""),
-          date: dateInput,
-          amount: moneyInput,
-          currency: currencyInput,
-          category: identifier,
-          kind: z.enum(["expense", "income", "refund"]).default("expense"),
-          idempotencyKey: z.uuid(),
-        })
-        .parse(await request.json());
+      const input = apiInputs.transactionCreate.parse(await request.json());
       if (["investments", "pension"].includes(input.category))
         throw new AppError(
           "Record the payment, then choose its Investment transfer or Pension contribution type.",
@@ -530,12 +452,13 @@ export async function handleApi(
           ],
           db,
         );
+        const sourceKey = `manual:${input.idempotencyKey}`;
         const [entry] = await query(
           `INSERT INTO transactions(account_id,source_key,amount,currency,kind,booked_at,merchant,description,manual)
-          VALUES($1,$2,$3,$4,$5,$6,$7,$8,true) ON CONFLICT(account_id,source_key) DO UPDATE SET source_key=excluded.source_key RETURNING id`,
+            VALUES($1,$2,$3,$4,$5,$6,$7,$8,true) ON CONFLICT(account_id,source_key) DO NOTHING RETURNING id`,
           [
             account.id,
-            `manual:${input.idempotencyKey}`,
+            sourceKey,
             input.kind === "expense" ? -magnitude : magnitude,
             input.currency,
             input.kind,
@@ -545,6 +468,19 @@ export async function handleApi(
           ],
           db,
         );
+        if (!entry) {
+          const [existing] = await query(
+            "SELECT id FROM transactions WHERE account_id=$1 AND source_key=$2",
+            [account.id, sourceKey],
+            db,
+          );
+          if (!existing)
+            throw new AppError(
+              "The cash transaction was removed while retrying. Refresh and try again.",
+              409,
+            );
+          return existing;
+        }
         await replaceAllocations(
           entry.id,
           input.kind === "income"
@@ -568,13 +504,9 @@ export async function handleApi(
       return json(result, 201);
     }
     if (route === "transactions/receipt-requirement" && method === "POST") {
-      const input = z
-        .object({
-          ids: z.array(z.uuid()).min(1).max(500),
-          receiptNotRequired: z.boolean(),
-        })
-        .strict()
-        .parse(await request.json());
+      const input = apiInputs.transactionsReceiptRequirement.parse(
+        await request.json(),
+      );
       const count = await transaction(async (db) => {
         await db.query("SELECT pg_advisory_xact_lock(4317004)");
         const entries = await query(
@@ -603,10 +535,7 @@ export async function handleApi(
       // Marking a one-off purchase must not turn its automatic categories
       // into a manual classification.
       const id = uuid(segments[1]);
-      const input = z
-        .object({ forecastExcluded: z.boolean() })
-        .strict()
-        .parse(await request.json());
+      const input = apiInputs.forecastExclusion.parse(await request.json());
       const [entry] = await query(
         "UPDATE transactions SET forecast_excluded=$2,updated_at=now() WHERE id=$1 RETURNING id",
         [id, input.forecastExcluded],
@@ -621,13 +550,9 @@ export async function handleApi(
       method === "POST"
     ) {
       const id = uuid(segments[1]);
-      const input = z
-        .object({
-          receiptNotRequired: z.boolean(),
-          similarPattern: z.string().trim().max(200).optional(),
-        })
-        .strict()
-        .parse(await request.json());
+      const input = apiInputs.transactionReceiptRequirement.parse(
+        await request.json(),
+      );
       const count = await transaction(async (db) => {
         await db.query("SELECT pg_advisory_xact_lock(4317004)");
         const [entry] = await query<SimilarTransaction>(
@@ -752,28 +677,7 @@ export async function handleApi(
         return json({ ...entry, allocations, receipts });
       }
       if (method === "POST") {
-        const input = z
-          .object({
-            kind: z.enum([
-              "expense",
-              "income",
-              "refund",
-              "transfer",
-              "cash_movement",
-              "investment",
-              "pension",
-            ]),
-            note: z.string().max(2000).default(""),
-            automatic: z.boolean().default(false),
-            similarPattern: z.string().trim().max(200).optional(),
-            similarIncludeManual: z.boolean().default(false),
-            forecastExcluded: z.boolean().optional(),
-            allocations: z
-              .array(z.object({ category_id: identifier, amount: moneyInput }))
-              .max(100)
-              .default([]),
-          })
-          .parse(await request.json());
+        const input = apiInputs.transactionUpdate.parse(await request.json());
         const count = await transaction(async (db) => {
           if (input.similarPattern !== undefined)
             await db.query("SELECT pg_advisory_xact_lock(4317004)");
@@ -921,7 +825,7 @@ export async function handleApi(
     if (route === "product-analytics" && method === "GET")
       return json(await productAnalytics(params));
     if (route === "receipts/upload" && method === "POST") {
-      const limit = 100 * 1024 * 1024;
+      const limit = MAX_RECEIPT_UPLOAD_SIZE;
       if (Number(request.headers.get("content-length")) > limit)
         throw new AppError("Upload at most 100 MB per batch.", 413);
       // Read through the limit even when the client omits Content-Length.
@@ -1008,10 +912,7 @@ export async function handleApi(
         );
       }
       if (action === "item-category" && method === "POST") {
-        const input = z
-          .object({ itemId: z.uuid(), categoryId: identifier })
-          .strict()
-          .parse(await request.json());
+        const input = apiInputs.receiptItemCategory.parse(await request.json());
         if (
           ["uncategorized", "investments", "pension"].includes(input.categoryId)
         )
@@ -1083,27 +984,7 @@ export async function handleApi(
         return json({ ok: true }, 202);
       }
       if (!action && method === "POST") {
-        const input = z
-          .object({
-            merchant: z.string().trim().min(1).max(200),
-            retailer: z.enum([
-              "unknown",
-              "rimi",
-              "partnerkaart",
-              "coop",
-              "maxima",
-              "lidl",
-              "wolt",
-              "amazon",
-            ]),
-            purchased_at: dateInput,
-            receipt_number: z.string().max(100).nullable().optional(),
-            currency: currencyInput,
-            total: moneyInput,
-            items: z.array(receiptItemInput).min(1).max(500),
-            remember: z.boolean().default(false),
-          })
-          .parse(await request.json());
+        const input = apiInputs.receiptUpdate.parse(await request.json());
         const total = parseMoney(input.total, input.currency),
           items = input.items.map((item) => ({
             ...item,
@@ -1171,9 +1052,7 @@ export async function handleApi(
         return json({ ok: true });
       }
       if (action === "link" && method === "POST") {
-        const input = z
-          .object({ transactionId: z.uuid(), amount: moneyInput })
-          .parse(await request.json());
+        const input = apiInputs.receiptLink.parse(await request.json());
         await transaction(async (db) => {
           const [receipt] = await query(
             "SELECT currency FROM receipts WHERE id=$1",
@@ -1192,9 +1071,7 @@ export async function handleApi(
         return json({ ok: true });
       }
       if (action === "unlink" && method === "POST") {
-        const input = z
-          .object({ transactionId: z.uuid() })
-          .parse(await request.json());
+        const input = apiInputs.receiptUnlink.parse(await request.json());
         await transaction((db) => unlinkReceipt(id, input.transactionId, db));
         return json({ ok: true });
       }
@@ -1229,22 +1106,19 @@ export async function handleApi(
       );
     if (route === "connections/start" && method === "POST") {
       if (
+        !mcp &&
         request.headers.get("origin") !== new URL(config.bankingRedirect).origin
       )
         throw new AppError(
           `Open the application at ${config.appUrl} before connecting a bank so the bank can return to your signed-in browser.`,
         );
-      const input = z
-        .object({
-          bank: z.string().max(200),
-          country: z.string().regex(/^[A-Z]{2}$/),
-        })
-        .parse(await request.json());
+      const input = apiInputs.bankStart.parse(await request.json());
       return json(
         await startBankAuthorization(
           input.bank,
           input.country,
-          owner.token_hash,
+          sessionHash,
+          mcp ? "mcp" : "web",
         ),
       );
     }
@@ -1317,13 +1191,7 @@ export async function handleApi(
     if (route === "merchants" && method === "GET")
       return json(await merchantGroups());
     if (route === "merchants" && method === "POST") {
-      const input = z
-        .object({
-          id: z.uuid().optional(),
-          name: z.string().trim().min(1).max(200),
-          aliases: z.array(z.string().trim().min(1).max(200)).max(500),
-        })
-        .parse(await request.json());
+      const input = apiInputs.merchantSave.parse(await request.json());
       return json(await saveMerchantGroup(input));
     }
     if (
@@ -1341,15 +1209,7 @@ export async function handleApi(
         ),
       );
     if (route === "rules" && method === "POST") {
-      const input = z
-        .object({
-          field: z.enum(["merchant", "description", "product"]),
-          pattern: z.string().trim().min(1).max(200),
-          category_id: identifier,
-          priority: z.number().int().min(0).max(10000).default(100),
-          applyExisting: z.boolean().default(false),
-        })
-        .parse(await request.json());
+      const input = apiInputs.ruleCreate.parse(await request.json());
       if (
         input.field === "product" &&
         ["investments", "pension"].includes(input.category_id)
@@ -1365,12 +1225,7 @@ export async function handleApi(
       return json(rule, 201);
     }
     if (route === "rules/preview" && method === "POST") {
-      const input = z
-        .object({
-          field: z.enum(["merchant", "description", "product"]),
-          pattern: z.string().trim().min(1).max(200),
-        })
-        .parse(await request.json());
+      const input = apiInputs.rulePreview.parse(await request.json());
       const rows =
         input.field === "product"
           ? await query(
@@ -1390,15 +1245,7 @@ export async function handleApi(
     if (route === "rules/similar" && method === "GET")
       return json(await similarCategoryRules());
     if (route === "rules/similar" && method === "DELETE") {
-      const input = z
-        .object({
-          merchant: z.string().min(1).max(500),
-          pattern: z.string().max(500),
-          kind: z.enum(["expense", "refund"]),
-          currency: z.string().regex(/^[A-Z]{3}$/),
-        })
-        .strict()
-        .parse(await request.json());
+      const input = apiInputs.similarRuleDelete.parse(await request.json());
       await transaction(async (db) => {
         if (!(await deleteSimilarCategoryRule(input, db)))
           throw new AppError("Remembered category not found.", 404);
@@ -1409,12 +1256,7 @@ export async function handleApi(
     if (route === "rules/apply" && method === "POST")
       return json({ count: await applyRulesToHistory() });
     if (segments[0] === "rules" && segments.length === 2 && method === "POST") {
-      const input = z
-        .object({
-          enabled: z.boolean(),
-          priority: z.number().int().min(0).max(10000),
-        })
-        .parse(await request.json());
+      const input = apiInputs.ruleUpdate.parse(await request.json());
       await query("UPDATE rules SET enabled=$2,priority=$3 WHERE id=$1", [
         uuid(segments[1]),
         input.enabled,
@@ -1433,13 +1275,7 @@ export async function handleApi(
       return json({ ok: true });
     }
     if (route === "categories" && method === "POST") {
-      const input = z
-        .object({
-          id: identifier.optional(),
-          name: z.string().trim().min(1).max(80),
-          color: z.string().regex(/^#[a-f\d]{6}$/i),
-        })
-        .parse(await request.json());
+      const input = apiInputs.categorySave.parse(await request.json());
       const id = input.id || `custom-${randomUUID()}`;
       await query(
         "INSERT INTO categories(id,name,color) VALUES($1,$2,$3) ON CONFLICT(id) DO UPDATE SET name=excluded.name,color=excluded.color",
@@ -1465,40 +1301,15 @@ export async function handleApi(
       });
     }
     if (route === "settings/review" && method === "POST") {
-      const input = z
-        .object({ receiptReviewRequired: z.boolean() })
-        .strict()
-        .parse(await request.json());
+      const input = apiInputs.receiptReview.parse(await request.json());
       return json(await saveReceiptReviewRequired(input.receiptReviewRequired));
     }
     if (route === "settings/import-window" && method === "POST") {
-      const input = z
-        .object({ startDate: dateInput })
-        .strict()
-        .parse(await request.json());
+      const input = apiInputs.importWindow.parse(await request.json());
       return json(await saveImportStartDate(input.startDate));
     }
     if (route === "settings/alerts" && method === "POST") {
-      const input = z
-        .object({
-          enabled: z.boolean(),
-          format: z.enum(["generic", "ntfy"]),
-          webhookUrl: z.string().max(2048).optional(),
-          token: z.string().max(1000).optional(),
-          clearToken: z.boolean().optional(),
-          clearWebhook: z.boolean().optional(),
-          categories: z
-            .object({
-              consent: z.boolean(),
-              sync: z.boolean(),
-              worker: z.boolean(),
-              budget: z.boolean(),
-            })
-            .strict(),
-          budgetThresholdPercent: z.number().int().min(50).max(100),
-        })
-        .strict()
-        .parse(await request.json());
+      const input = apiInputs.alertSave.parse(await request.json());
       return json(await saveAlertConfig(input));
     }
     if (route === "settings/alerts/test" && method === "POST") {
@@ -1508,13 +1319,7 @@ export async function handleApi(
       return json(await getBackupSchedule());
     }
     if (route === "settings/backup" && method === "POST") {
-      const input = z
-        .object({
-          frequency: z.enum(["off", "daily", "weekly"]),
-          retentionCount: z.number().int().min(1).max(90),
-        })
-        .strict()
-        .parse(await request.json());
+      const input = apiInputs.backupSave.parse(await request.json());
       return json(await saveBackupSchedule(input));
     }
     if (route === "settings/backup/run" && method === "POST") {
@@ -1523,16 +1328,7 @@ export async function handleApi(
       );
     }
     if (route === "settings/lidl" && method === "POST") {
-      const input = z
-        .object({
-          user: z
-            .email()
-            .max(254)
-            .transform((value) => value.toLowerCase()),
-          password: z.string().max(1000).optional(),
-          enabled: z.boolean(),
-        })
-        .parse(await request.json());
+      const input = apiInputs.lidlSave.parse(await request.json());
       await saveLidl(input);
       if (input.enabled) await enqueue("lidl-sync", {}, "lidl");
       return json({ ok: true }, 202);
@@ -1563,12 +1359,7 @@ export async function handleApi(
       });
     }
     if (route === "settings/password" && method === "POST") {
-      const input = z
-        .object({
-          currentPassword: z.string(),
-          password: z.string().min(12).max(256),
-        })
-        .parse(await request.json());
+      const input = apiInputs.passwordChange.parse(await request.json());
       // A stolen session must not allow unlimited password guesses.
       await withLoginLimit(request, () => login(input.currentPassword));
       await transaction(async (db) => {
@@ -1576,7 +1367,7 @@ export async function handleApi(
           await hashPassword(input.password),
         ]);
         await db.query("DELETE FROM web_sessions WHERE token_hash<>$1", [
-          owner.token_hash,
+          sessionHash,
         ]);
       });
       return json({ ok: true });
@@ -1626,6 +1417,12 @@ export async function handleApi(
       );
     if (route === "export" && method === "GET") return await exportCsv(params);
     throw new AppError("This endpoint was not found.", 404);
+  });
+}
+
+async function apiResponse(action: () => Promise<NextResponse>) {
+  try {
+    return await action();
   } catch (error) {
     if (error instanceof z.ZodError)
       return json(

@@ -3,7 +3,10 @@ import { mkdtemp, rm, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import pg from "pg";
-import { generateKeyPairSync } from "node:crypto";
+import { generateKeyPairSync, randomBytes, randomUUID } from "node:crypto";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { CallToolResultSchema } from "@modelcontextprotocol/sdk/types.js";
 import { isolatedDatabase } from "./test-database";
 import {
   receiptText,
@@ -4533,6 +4536,278 @@ KUUPÄEV: 02.10.2026`;
         )[0].n,
         1,
       );
+    },
+  );
+  await check(
+    "MCP requires its own bearer token and returns read-only financial reports",
+    async () => {
+      const { NextRequest } = await import("next/server");
+      const { POST, GET } = await import("../src/app/api/mcp/route");
+      const endpoint = new URL("http://127.0.0.1:4317/api/mcp");
+      const previousToken = config.mcpToken;
+      const previousWriteToken = config.mcpWriteToken;
+      const token = randomBytes(32).toString("hex");
+      const authorization = `Bearer ${token}`;
+      const client = new Client({ name: "expenses-integration", version: "1" });
+      const transport = new StreamableHTTPClientTransport(endpoint, {
+        requestInit: { headers: { authorization } },
+        fetch: (url, init) => POST(new NextRequest(new Request(url, init))),
+      });
+      const call = async (name: string, args: Record<string, unknown>) =>
+        CallToolResultSchema.parse(
+          await client.callTool({ name, arguments: args }),
+        );
+      try {
+        config.mcpToken = "";
+        config.mcpWriteToken = "";
+        assert.equal((await GET(new NextRequest(endpoint))).status, 404);
+        config.mcpWriteToken = randomBytes(32).toString("hex");
+        config.mcpToken = token;
+        const denied = await GET(new NextRequest(endpoint));
+        assert.equal(denied.status, 401);
+        assert.match(denied.headers.get("www-authenticate") || "", /^Bearer /);
+        assert.equal(
+          (
+            await GET(
+              new NextRequest(endpoint, {
+                headers: { authorization: `Bearer ${config.inboundToken}` },
+              }),
+            )
+          ).status,
+          401,
+        );
+        assert.equal(
+          (
+            await GET(
+              new NextRequest(endpoint, {
+                headers: { authorization, origin: "https://untrusted.example" },
+              }),
+            )
+          ).status,
+          403,
+        );
+        const stream = await GET(
+          new NextRequest(endpoint, { headers: { authorization } }),
+        );
+        assert.equal(stream.status, 405);
+        assert.equal(stream.headers.get("allow"), "POST");
+        const tooLarge = await POST(
+          new NextRequest(endpoint, {
+            method: "POST",
+            headers: {
+              authorization,
+              "content-type": "application/json",
+              accept: "application/json, text/event-stream",
+            },
+            body: JSON.stringify("x".repeat(64 * 1024)),
+          }),
+        );
+        assert.equal(tooLarge.status, 413);
+
+        await client.connect(transport);
+        const { tools } = await client.listTools();
+        assert.deepEqual(tools.map((tool) => tool.name).sort(), [
+          "get_receipt",
+          "get_spending_overview",
+          "list_receipts",
+          "list_transactions",
+        ]);
+        assert.ok(tools.every((tool) => tool.annotations?.readOnlyHint));
+        assert.equal((await call("create_cash_transaction", {})).isError, true);
+
+        const payments = await call("list_transactions", {
+          search: "TEST SPLIT SHOP",
+          category: "groceries",
+          status: "BOOK",
+          from: "2026-10-07",
+          to: "2026-10-08",
+        });
+        assert.equal(payments.structuredContent?.count, 1);
+        assert.equal(payments.structuredContent?.bookedTotal, -510);
+        assert.equal(payments.structuredContent?.categoryTotal, 300);
+
+        const report = await call("get_spending_overview", {
+          month: "2026-10",
+        });
+        const webReport = await overview("2026-10", "EUR");
+        assert.equal(report.structuredContent?.spending, webReport.spending);
+        assert.equal(report.structuredContent?.toExclusive, "2026-11-01");
+
+        const receipts = await call("list_receipts", {
+          search: "CASH-TENDER-1",
+        });
+        assert.ok(Array.isArray(receipts.structuredContent?.rows));
+        assert.equal(receipts.structuredContent.rows.length, 1);
+        const [summary] = receipts.structuredContent.rows;
+        const receipt = await call("get_receipt", { id: summary.id });
+        assert.ok(receipt.structuredContent);
+        assert.equal(receipt.structuredContent?.total, 510);
+        assert.ok(
+          Array.isArray(receipt.structuredContent?.items) &&
+            receipt.structuredContent.items.length > 0,
+        );
+        assert.ok(
+          !("storage_path" in summary) &&
+            !("text" in receipt.structuredContent),
+        );
+
+        const invalid = await call("list_transactions", {
+          from: "2026-11-01",
+          to: "2026-10-01",
+        });
+        assert.equal(invalid.isError, true);
+      } finally {
+        await client.close();
+        config.mcpToken = previousToken;
+        config.mcpWriteToken = previousWriteToken;
+      }
+    },
+  );
+  await check(
+    "owner MCP shares UI validation, processes uploads, and preserves edits when cash creation is retried",
+    async () => {
+      const { NextRequest } = await import("next/server");
+      const { POST } = await import("../src/app/api/mcp/route");
+      const { handleApi } = await import("../src/server/api");
+      const base = "http://127.0.0.1:4317";
+      const previousWriteToken = config.mcpWriteToken;
+      config.mcpWriteToken = randomBytes(32).toString("hex");
+      const authorization = `Bearer ${config.mcpWriteToken}`;
+      const client = new Client({
+        name: "expenses-owner-integration",
+        version: "1",
+      });
+      const transport = new StreamableHTTPClientTransport(
+        new URL("/api/mcp", base),
+        {
+          requestInit: { headers: { authorization } },
+          fetch: (url, init) => POST(new NextRequest(new Request(url, init))),
+        },
+      );
+      const call = async (name: string, args: Record<string, unknown> = {}) =>
+        CallToolResultSchema.parse(
+          await client.callTool({ name, arguments: args }),
+        );
+      const successful = async (
+        name: string,
+        args?: Record<string, unknown>,
+      ) => {
+        const result = await call(name, args);
+        assert.ok(!result.isError, JSON.stringify(result.content));
+        assert.ok(result.structuredContent);
+        return result.structuredContent;
+      };
+      let ownerSeeded = false;
+      try {
+        await client.connect(transport);
+        const { tools } = await client.listTools();
+        const create = tools.find(
+          (tool) => tool.name === "create_cash_transaction",
+        );
+        assert.equal(create?.annotations?.readOnlyHint, false);
+        assert.ok(create?.inputSchema.properties?.body);
+        assert.equal(
+          tools.find((tool) => tool.name === "delete_cash_transaction")
+            ?.annotations?.destructiveHint,
+          true,
+        );
+        assert.ok(
+          !tools.some((tool) => /^(auth|inbound\/email)/.test(tool.name)),
+        );
+        assert.equal(
+          (await call("get_app_state")).structuredContent?.status,
+          403,
+        );
+        await query(
+          "INSERT INTO owner(id,name,password_hash) VALUES(1,'MCP test','unused')",
+        );
+        ownerSeeded = true;
+
+        const transportReply = await handleApi(
+          new NextRequest(new URL("/api/categories", base), {
+            method: "POST",
+            headers: { authorization, origin: "https://untrusted.example" },
+          }),
+          ["categories"],
+        );
+        assert.equal(transportReply.status, 403);
+
+        const body = {
+          merchant: "MCP test cash shop",
+          date: "2026-10-10",
+          amount: "5.10",
+          currency: "EUR",
+          category: "groceries",
+          idempotencyKey: randomUUID(),
+        };
+        const added = await successful("create_cash_transaction", { body });
+        const id = added.id;
+        assert.equal(typeof id, "string");
+        const invalid = await call("update_transaction", {
+          id,
+          body: {
+            kind: "expense",
+            allocations: [{ category_id: "household", amount: "5.00" }],
+          },
+        });
+        assert.equal(invalid.isError, true);
+        await successful("update_transaction", {
+          id,
+          body: {
+            kind: "expense",
+            note: "MCP correction",
+            allocations: [{ category_id: "household", amount: "5.10" }],
+          },
+        });
+        assert.equal(
+          (await successful("create_cash_transaction", { body })).id,
+          id,
+        );
+        const entry = await successful("get_transaction", { id });
+        assert.equal(entry.amount, -510);
+        assert.equal(entry.note, "MCP correction");
+        assert.ok(Array.isArray(entry.allocations));
+        assert.equal(entry.allocations[0].category_id, "household");
+        assert.equal(
+          (await successful("get_transaction_journal", { id })).status,
+          undefined,
+        );
+
+        const file = Buffer.from(
+          receiptText("Rimi", "MCP-UPLOAD-TEST", "10.10.2026"),
+        );
+        const upload = await successful("upload_receipts", {
+          retailer: "rimi",
+          files: [
+            { filename: "mcp-test.txt", base64: file.toString("base64") },
+          ],
+        });
+        assert.ok(Array.isArray(upload.results));
+        const receiptId = upload.results[0].id;
+        assert.equal(typeof receiptId, "string");
+        const downloaded = await call("download_receipt", { id: receiptId });
+        const [attachment] = downloaded.content;
+        assert.ok(
+          attachment.type === "resource" && "blob" in attachment.resource,
+        );
+        assert.equal(attachment.resource.blob, file.toString("base64"));
+        await successful("delete_receipt", { id: receiptId });
+        await successful("delete_cash_transaction", { id });
+        assert.equal(
+          (await call("get_transaction", { id })).structuredContent?.status,
+          404,
+        );
+        const exported = await call("export_csv", {
+          type: "expenses",
+          search: "MCP test cash shop",
+        });
+        assert.equal(exported.structuredContent?.mimeType, "text/csv");
+        assert.ok(exported.content[0].type === "resource");
+      } finally {
+        if (ownerSeeded) await query("DELETE FROM owner WHERE id=1");
+        await client.close();
+        config.mcpWriteToken = previousWriteToken;
+      }
     },
   );
   await check(

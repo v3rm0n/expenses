@@ -11,6 +11,7 @@ A self-hosted, single-owner web app for tracking bank transactions and itemized 
 - Advanced bookkeeping with manual split journals, a general ledger, trial balance, chart of accounts, income statement, and balance sheet.
 - Monthly spending plans, remaining allowances, spending forecasts, bill checklists, and investment/pension goals, with each currency tracked separately.
 - Detailed spending, income, cash flow, merchant, and contribution history analysis.
+- MCP access for supported clients, with separate read-only and owner credentials for reporting and day-to-day operations.
 - CSV exports and encrypted backups of the database and original documents.
 
 ## Screenshots

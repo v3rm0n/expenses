@@ -93,6 +93,7 @@ export async function startBankAuthorization(
   bankName: string,
   country: string,
   ownerSession: string,
+  source: "web" | "mcp" = "web",
 ) {
   const bank = (await availableBanks(country)).find(
     (bank) => bank.name === bankName,
@@ -101,7 +102,7 @@ export async function startBankAuthorization(
     throw new AppError(
       "This bank is not available for personal accounts in the selected country.",
     );
-  const state = secretToken();
+  const state = `${source === "mcp" ? "mcp_" : ""}${secretToken()}`;
   const validUntil = new Date(
     Date.now() +
       Math.min(bank.maximum_consent_validity, 180 * 24 * 3600) * 1000,

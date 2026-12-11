@@ -13,6 +13,8 @@ export const config = {
   encryptionKey: process.env.ENCRYPTION_KEY || "",
   setupToken: process.env.OWNER_SETUP_TOKEN || "",
   inboundToken: process.env.INBOUND_EMAIL_TOKEN || "",
+  mcpToken: process.env.EXPENSES_MCP_TOKEN || "",
+  mcpWriteToken: process.env.EXPENSES_MCP_WRITE_TOKEN || "",
   bankingId: process.env.ENABLE_BANKING_APP_ID || "",
   bankingKeyPath: process.env.ENABLE_BANKING_PRIVATE_KEY_PATH || "",
   bankingRedirect:
@@ -51,11 +53,37 @@ export function assertConfig() {
     throw new Error(
       "OWNER_SETUP_TOKEN and INBOUND_EMAIL_TOKEN must be different random values.",
     );
+  if (config.mcpToken && !validMcpToken())
+    throw new Error(
+      "EXPENSES_MCP_TOKEN must be a separate random secret of 64 lowercase hexadecimal characters.",
+    );
+  if (config.mcpWriteToken && !validMcpWriteToken())
+    throw new Error(
+      "EXPENSES_MCP_WRITE_TOKEN must be a separate random secret of 64 lowercase hexadecimal characters.",
+    );
   try {
     new Intl.DateTimeFormat("sv-SE", { timeZone: config.timeZone });
   } catch {
     throw new Error("APP_TIMEZONE must be a valid IANA time zone name.");
   }
+}
+export function validMcpToken() {
+  return validMcpSecret(config.mcpToken);
+}
+export function validMcpWriteToken() {
+  return (
+    config.mcpWriteToken !== config.mcpToken &&
+    validMcpSecret(config.mcpWriteToken)
+  );
+}
+function validMcpSecret(token: string) {
+  return (
+    /^[a-f\d]{64}$/.test(token) &&
+    randomToken(token) &&
+    token !== config.encryptionKey.toLowerCase() &&
+    token !== config.setupToken &&
+    token !== config.inboundToken
+  );
 }
 // Rejects short tokens, the .env.example placeholders, and obviously
 // repetitive values. Generated tokens pass easily.
