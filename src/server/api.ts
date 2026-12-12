@@ -7,6 +7,7 @@ import {
   importStartDate,
   saveImportStartDate,
   requireImportDate,
+  lockImportWindow,
 } from "./import-window";
 import { NextRequest, NextResponse } from "next/server";
 import { readFile } from "node:fs/promises";
@@ -89,7 +90,6 @@ import {
   MAX_FILE_SIZE,
   deleteReceipt,
   replaceReceiptItems,
-  applyRulesToHistory,
   recordCashPayment,
   unlinkReceipt,
   storageFile,
@@ -104,11 +104,16 @@ import {
   setEmailResolved,
 } from "./email";
 import {
+  applyRulesToHistory,
+  applySimilarRuleDeletion,
+  ruleTransaction,
+  type RuleScope,
+} from "./rule-history";
+import {
   applyAllocations,
   autoMatchReceipt,
   linkReceipt,
   lockReceiptAllocations,
-  reclassify,
   refreshReceiptAllocations,
   replaceAllocations,
 } from "./ledger";
@@ -738,6 +743,8 @@ function dispatchApi(
       if (method === "POST") {
         const input = apiInputs.transactionUpdate.parse(await request.json());
         const count = await transaction(async (db) => {
+          // Rule deletion acquires its rule and payment locks in the opposite order.
+          await lockImportWindow(db);
           if (input.similarPattern !== undefined)
             await db.query("SELECT pg_advisory_xact_lock(4317004)");
           await lockReceiptAllocations(db);
@@ -1288,11 +1295,15 @@ function dispatchApi(
         throw new AppError(
           "Investment and pension rules must match a payment merchant or description.",
         );
-      const [rule] = await query(
-        "INSERT INTO rules(field,pattern,category_id,priority) VALUES($1,$2,$3,$4) RETURNING id",
-        [input.field, input.pattern, input.category_id, input.priority],
-      );
-      if (input.applyExisting) await applyRulesToHistory();
+      const rule = await ruleTransaction(async (db) => {
+        const [created] = await query(
+          "INSERT INTO rules(field,pattern,category_id,priority) VALUES($1,$2,$3,$4) RETURNING id",
+          [input.field, input.pattern, input.category_id, input.priority],
+          db,
+        );
+        if (input.applyExisting) await applyRulesToHistory(db, input);
+        return created;
+      });
       return json(rule, 201);
     }
     if (route === "rules/preview" && method === "POST") {
@@ -1317,11 +1328,10 @@ function dispatchApi(
       return json(await similarCategoryRules());
     if (route === "rules/similar" && method === "DELETE") {
       const input = apiInputs.similarRuleDelete.parse(await request.json());
-      await transaction(async (db) => {
-        await lockReceiptAllocations(db);
+      await ruleTransaction(async (db) => {
         if (!(await deleteSimilarCategoryRule(input, db)))
           throw new AppError("Remembered category not found.", 404);
-        await reclassify(db);
+        await applySimilarRuleDeletion(input, db);
       });
       return json({ ok: true });
     }
@@ -1329,12 +1339,14 @@ function dispatchApi(
       return json({ count: await applyRulesToHistory() });
     if (segments[0] === "rules" && segments.length === 2 && method === "POST") {
       const input = apiInputs.ruleUpdate.parse(await request.json());
-      await query("UPDATE rules SET enabled=$2,priority=$3 WHERE id=$1", [
-        uuid(segments[1]),
-        input.enabled,
-        input.priority,
-      ]);
-      await applyRulesToHistory();
+      await ruleTransaction(async (db) => {
+        const [rule] = await query<RuleScope>(
+          "UPDATE rules SET enabled=$2,priority=$3 WHERE id=$1 RETURNING field,pattern",
+          [uuid(segments[1]), input.enabled, input.priority],
+          db,
+        );
+        if (rule) await applyRulesToHistory(db, rule);
+      });
       return json({ ok: true });
     }
     if (
@@ -1342,8 +1354,14 @@ function dispatchApi(
       segments.length === 2 &&
       method === "DELETE"
     ) {
-      await query("DELETE FROM rules WHERE id=$1", [uuid(segments[1])]);
-      await applyRulesToHistory();
+      await ruleTransaction(async (db) => {
+        const [rule] = await query<RuleScope>(
+          "DELETE FROM rules WHERE id=$1 RETURNING field,pattern",
+          [uuid(segments[1])],
+          db,
+        );
+        if (rule) await applyRulesToHistory(db, rule);
+      });
       return json({ ok: true });
     }
     if (route === "categories" && method === "POST") {

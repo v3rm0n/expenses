@@ -19,7 +19,6 @@ import {
   autoMatchReceipt,
   linkReceipt,
   lockReceiptAllocations,
-  reclassify,
   refreshReceiptAllocations,
   replaceAllocations,
 } from "./ledger";
@@ -27,6 +26,8 @@ import {
   recategorizeWoltDiscounts,
   type ReceiptOrderContext,
 } from "../lib/wolt-receipt";
+
+export { applyRulesToHistory } from "./rule-history";
 
 export const MAX_FILE_SIZE = 15 * 1024 * 1024;
 export function detectFile(buffer: Buffer, filename: string) {
@@ -543,57 +544,6 @@ export async function replaceReceiptItems(
       ],
     );
   }
-}
-// Re-applies product rules to automatic receipt items, then reclassifies.
-export async function applyRulesToHistory() {
-  return transaction(async (db) => {
-    await lockReceiptAllocations(db);
-    const rules = await query<Rule>(
-      "SELECT * FROM rules WHERE enabled AND field='product' ORDER BY priority",
-      [],
-      db,
-    );
-    const items = await query(
-      "SELECT i.*,r.merchant,r.retailer FROM receipt_items i JOIN receipts r ON r.id=i.receipt_id ORDER BY i.receipt_id,i.position",
-      [],
-      db,
-    );
-    let receiptId: string | undefined, previousCategory: string | undefined;
-    for (const item of items) {
-      if (item.receipt_id !== receiptId) {
-        receiptId = item.receipt_id;
-        previousCategory = undefined;
-      }
-      let category = item.category_id;
-      if (!item.manual) {
-        const rule = matchingRule(
-          rules,
-          item.merchant || "",
-          "",
-          item.description,
-        );
-        // Without a matching rule, restore the parser's category. Older rows
-        // without one keep their current category.
-        category =
-          rule?.category_id || item.parsed_category_id || item.category_id;
-        if (
-          !rule &&
-          item.retailer === "wolt" &&
-          /^Discount$/i.test(item.description) &&
-          item.amount < 0 &&
-          previousCategory
-        )
-          category = previousCategory;
-        if (category !== item.category_id)
-          await db.query(
-            "UPDATE receipt_items SET category_id=$2 WHERE id=$1",
-            [item.id, category],
-          );
-      }
-      if (item.amount > 0) previousCategory = category;
-    }
-    return reclassify(db);
-  });
 }
 // Records the unpaid part of a receipt as a cash payment. Recording again
 // tops up the receipt's existing cash payment rather than replacing it.

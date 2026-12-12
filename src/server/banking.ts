@@ -18,8 +18,13 @@ import {
   linkReceipt,
   lockReceiptAllocations,
   refreshReceiptAllocations,
+  type AllocationBatch,
 } from "./ledger";
-import { inheritReceiptRequirement } from "./merchant-history";
+import {
+  explicitReceiptRequirement,
+  inheritReceiptRequirement,
+  MerchantHistory,
+} from "./merchant-history";
 import { enqueue } from "./queue";
 import { importStartDate, lockImportWindow } from "./import-window";
 
@@ -343,13 +348,20 @@ export async function importBankTransactions(
   const statusPriority = (status: string) =>
     status === "BOOK" ? 2 : status === "PDNG" ? 1 : 0;
   const bookedIds = new Set<string>();
+  const batch: AllocationBatch = { history: new MerchantHistory() };
   let count = 0;
+  const previousRows = await query(
+    `SELECT t.*,EXISTS(SELECT 1 FROM corrections c WHERE c.entity_id=t.id::text AND ${explicitReceiptRequirement}) AS explicit_receipt_requirement
+     FROM transactions t WHERE account_id=$1 AND source_key=ANY($2::text[]) ORDER BY id FOR UPDATE OF t`,
+    [accountId, [...candidates.keys()]],
+    db,
+  );
+  const previousByKey = new Map(
+    previousRows.map((row) => [row.source_key, row]),
+  );
+  const auditRows: { id: string; raw: BankTransaction; hash: string }[] = [];
   for (const [key, group] of candidates) {
-    const [previous] = await query(
-      "SELECT * FROM transactions WHERE account_id=$1 AND source_key=$2 FOR UPDATE",
-      [accountId, key],
-      db,
-    );
+    const previous = previousByKey.get(key);
     const previousKey = previous ? bankRevisionKey(previous.raw) : null;
     const revisions = group.map((raw) => {
       const payload = JSON.stringify(raw);
@@ -395,15 +407,10 @@ export async function importBankTransactions(
           a.hash.localeCompare(b.hash),
       );
     const selected = applicable[0];
-    const audit = async (id: string) => {
-      await db.query(
-        `INSERT INTO transaction_revisions(transaction_id,payload_hash,raw)
-         SELECT $1,r.hash,r.raw FROM jsonb_to_recordset($2::jsonb) AS r(hash text, raw jsonb)
-         ON CONFLICT DO NOTHING`,
-        [id, JSON.stringify(revisions.map(({ raw, hash }) => ({ raw, hash })))],
-      );
+    const audit = (id: string) => {
+      for (const { raw, hash } of revisions) auditRows.push({ id, raw, hash });
     };
-    if (previous) await audit(previous.id);
+    if (previous) audit(previous.id);
     if (!selected) continue;
     const { raw, status, payload } = selected;
     const revisionHash = digest(selected.revisionKey);
@@ -523,12 +530,22 @@ export async function importBankTransactions(
       ],
       db,
     );
-    if (!previous) await audit(entry.id);
+    if (!previous) audit(entry.id);
     // Only a new booking can settle a pending payment. Replaying a booking
     // could otherwise claim a newer, identical pending payment.
     if (status === "BOOK" && previous?.status !== "BOOK")
       bookedIds.add(entry.id);
     if (entry.manual) {
+      // A reimport can move or resize a payment that teaches later rows.
+      if (
+        previous &&
+        (previous.amount !== amount ||
+          previous.currency !== currency ||
+          previous.kind !== actualKind ||
+          previous.status !== status ||
+          previous.merchant !== merchant)
+      )
+        batch.history.categories.clear();
       const existing = await query(
         "SELECT * FROM allocations WHERE transaction_id=$1 ORDER BY category_id",
         [entry.id],
@@ -552,14 +569,26 @@ export async function importBankTransactions(
             [shares[i], entry.id, existing[i].category_id],
           );
       }
-    } else await applyAllocations(entry.id, db);
+    } else await applyAllocations(entry.id, db, false, batch);
+    // Reimports can move explicit receipt decisions between history partitions.
+    if (previous?.explicit_receipt_requirement)
+      batch.history.receiptRequirements.clear();
     if (!previous) {
       await inheritReceiptRequirement(
         { id: entry.id, merchant, kind, currency },
         db,
+        batch.history,
       );
       count++;
     }
+  }
+  for (let i = 0; i < auditRows.length; i += 500) {
+    await db.query(
+      `INSERT INTO transaction_revisions(transaction_id,payload_hash,raw)
+       SELECT r.id,r.hash,r.raw FROM jsonb_to_recordset($1::jsonb) AS r(id uuid,hash text,raw jsonb)
+       ON CONFLICT DO NOTHING`,
+      [JSON.stringify(auditRows.slice(i, i + 500))],
+    );
   }
   for (const id of bookedIds) await settlePendingPayment(id, db);
   return count;

@@ -12,7 +12,15 @@ import { prorate } from "../lib/money";
 import type { Allocation, Rule } from "../lib/types";
 import { AppError } from "./errors";
 import { similarCategory } from "./similar-transactions";
-import { historicalMerchantCategory } from "./merchant-history";
+import {
+  historicalMerchantCategory,
+  MerchantHistory,
+} from "./merchant-history";
+
+export type AllocationBatch = {
+  history: MerchantHistory;
+  rules?: Rule[];
+};
 
 // Payment links can span multiple transactions and receipts. Take this lock
 // before their row locks so concurrent imports and edits rebuild a single
@@ -78,9 +86,11 @@ export async function applyAllocations(
   id: string,
   db: DB = pool,
   force = false,
+  batch?: AllocationBatch,
 ): Promise<void> {
   if (db === pool) return transaction((tx) => applyAllocations(id, tx, force));
-  await lockReceiptAllocations(db);
+  // Both batch callers acquire the lock before processing any rows.
+  if (!batch) await lockReceiptAllocations(db);
   const [entry] = await query(
     `SELECT t.*,a.source='cash' AND t.source_key LIKE 'receipt:%' AS receipt_cash
      FROM transactions t JOIN accounts a ON a.id=t.account_id WHERE t.id=$1 FOR UPDATE OF t`,
@@ -88,11 +98,14 @@ export async function applyAllocations(
     db,
   );
   if (!entry || (entry.manual && !force)) return;
-  const rules = await query<Rule>(
-    "SELECT * FROM rules WHERE enabled ORDER BY priority,created_at",
-    [],
-    db,
-  );
+  const rules =
+    batch?.rules ??
+    (await query<Rule>(
+      "SELECT * FROM rules WHERE enabled ORDER BY priority,created_at",
+      [],
+      db,
+    ));
+  if (batch) batch.rules = rules;
   const rule = matchingRule(rules, entry.merchant, entry.description);
   const ownTransfer =
     entry.counterparty_iban &&
@@ -219,6 +232,7 @@ export async function applyAllocations(
                     kind,
                   },
                   db,
+                  entry.manual ? undefined : batch?.history,
                 )) ??
             merchantCategory(entry.merchant, entry.description, entry.mcc),
           amount: remainder,
@@ -534,14 +548,21 @@ export async function linkReceipt(
   );
   await refreshReceiptAllocations([receiptId], db);
 }
-export async function reclassify(db: DB = pool): Promise<number> {
-  if (db === pool) return transaction((tx) => reclassify(tx));
+export async function reclassify(
+  db: DB = pool,
+  ids?: string[],
+): Promise<number> {
+  if (db === pool) return transaction((tx) => reclassify(tx, ids));
   await lockReceiptAllocations(db);
-  const entries = await query(
-    "SELECT id FROM transactions WHERE NOT manual",
-    [],
+  if (ids?.length === 0) return 0;
+  const entries = await query<{ id: string }>(
+    `SELECT id FROM transactions WHERE NOT manual
+      ${ids ? "AND id=ANY($1::uuid[])" : ""} ORDER BY id`,
+    ids ? [ids] : [],
     db,
   );
-  for (const entry of entries) await applyAllocations(entry.id, db);
+  const batch: AllocationBatch = { history: new MerchantHistory() };
+  for (const entry of entries)
+    await applyAllocations(entry.id, db, false, batch);
   return entries.length;
 }

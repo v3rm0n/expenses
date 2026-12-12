@@ -264,6 +264,14 @@ try {
   );
 
   await check(
+    "rule history is atomic and bounded by affected records",
+    async () => {
+      const { testRuleHistory } =
+        await import("../tests/rule-history-integration");
+      await testRuleHistory();
+    },
+  );
+  await check(
     "ignoring accounts hides stored transactions and totals reversibly",
     async () => {
       const { transactionList, transactionFilters, applicationState } =
