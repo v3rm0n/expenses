@@ -77,6 +77,193 @@ const check = (message: string, fn: () => Promise<void>) =>
 try {
   await migrate();
   await check(
+    "operations health tracks worker outages and scheduled backup recovery",
+    async () => {
+      const { NextRequest } = await import("next/server");
+      const { handleApi } = await import("../src/server/api");
+      const { getActiveAlerts } = await import("../src/server/alerts");
+      const { runScheduledBackup, saveBackupSchedule } =
+        await import("../src/server/backup");
+      const endpoint = (segments: string[]) =>
+        handleApi(
+          new NextRequest(`${config.appUrl}/api/${segments.join("/")}`),
+          segments,
+        );
+      const health = async (status: number, worker: string, backup: string) => {
+        const liveness = await endpoint(["health"]);
+        assert.equal(liveness.status, 200);
+        assert.deepEqual(await liveness.json(), { ok: true });
+
+        const operations = await endpoint(["health", "operations"]);
+        assert.equal(operations.status, status);
+        assert.deepEqual(await operations.json(), {
+          ok: status === 200,
+          worker,
+          backup,
+        });
+        assert.match(operations.headers.get("cache-control") ?? "", /no-store/);
+      };
+      const backupAlert = async () =>
+        (await getActiveAlerts()).find((alert) => alert.category === "backup");
+      await health(503, "missing", "off");
+      await query(
+        "INSERT INTO settings (key,value,updated_at) VALUES ('worker_heartbeat','true',now()-interval '11 minutes')",
+      );
+      await health(503, "stale", "off");
+      await query(
+        "UPDATE settings SET updated_at=now() WHERE key='worker_heartbeat'",
+      );
+      await health(200, "ok", "off");
+
+      await saveBackupSchedule({ frequency: "daily", retentionCount: 2 });
+      await health(200, "ok", "ok");
+      await query(`UPDATE settings SET value=value || '{"enabledAt":"2000-01-01T00:00:00Z"}'
+      WHERE key='backup:schedule'`);
+      await health(503, "ok", "overdue");
+      assert.equal((await backupAlert())?.href, "/settings?section=backups");
+
+      const unusableDirectory = path.join(temporary, "unusable-backup-dir");
+      await writeFile(unusableDirectory, "test fixture");
+      assert.equal(
+        (await runScheduledBackup({ backupDir: unusableDirectory })).lastStatus,
+        "error",
+      );
+      await health(503, "ok", "failed");
+      assert.equal((await backupAlert())?.severity, "critical");
+      await saveBackupSchedule({ frequency: "off", retentionCount: 2 });
+      await health(200, "ok", "off");
+      assert.equal(await backupAlert(), undefined);
+
+      await saveBackupSchedule({ frequency: "daily", retentionCount: 2 });
+      assert.equal(
+        (
+          await runScheduledBackup({
+            backupDir: path.join(temporary, "scheduled-backups"),
+          })
+        ).lastStatus,
+        "ok",
+      );
+      await health(200, "ok", "ok");
+      assert.equal(await backupAlert(), undefined);
+      await query(
+        "DELETE FROM settings WHERE key IN ('worker_heartbeat','backup:schedule')",
+      );
+    },
+  );
+
+  await check(
+    "webhook delivery preserves concurrent alert settings and destination-specific deduplication",
+    async () => {
+      const {
+        dispatchPendingAlerts,
+        getAlertConfigSummary,
+        saveAlertConfig,
+        sendTestAlert,
+      } = await import("../src/server/alerts");
+      const categories = {
+        consent: false,
+        sync: false,
+        worker: true,
+        backup: false,
+        budget: false,
+      };
+      const original = {
+        enabled: true,
+        format: "generic" as const,
+        webhookUrl: "https://old.example.com/topic",
+        categories,
+        budgetThresholdPercent: 85,
+      };
+      const fetch = globalThis.fetch;
+      try {
+        await saveAlertConfig(original);
+        globalThis.fetch = async (url) => {
+          assert.equal(String(url), original.webhookUrl);
+          return new Response(null, { status: 503 });
+        };
+        assert.deepEqual(await dispatchPendingAlerts(), { sent: 0 });
+        assert.match(
+          (await getAlertConfigSummary()).lastError ?? "",
+          /HTTP 503/,
+        );
+
+        // Change an unrelated setting while delivery is running and reject duplicate dispatch.
+        globalThis.fetch = async (url) => {
+          assert.equal(String(url), original.webhookUrl);
+          assert.deepEqual(await dispatchPendingAlerts(), { sent: 0 });
+          const saved = await saveAlertConfig({
+            ...original,
+            budgetThresholdPercent: 92,
+          });
+          assert.equal(saved.budgetThresholdPercent, 92);
+          return new Response(null, { status: 204 });
+        };
+        assert.deepEqual(await dispatchPendingAlerts(), { sent: 1 });
+        const delivered = await getAlertConfigSummary();
+        assert.equal(delivered.budgetThresholdPercent, 92);
+        assert.ok(delivered.lastDispatchedAt);
+        assert.equal(delivered.lastError, null);
+        assert.deepEqual(await dispatchPendingAlerts(), { sent: 0 });
+
+        const next = {
+          ...original,
+          webhookUrl: "https://next.example.com/topic",
+        };
+        await saveAlertConfig(next);
+        globalThis.fetch = async (url) => {
+          assert.equal(String(url), next.webhookUrl);
+          await saveAlertConfig({ ...next, enabled: false });
+          return new Response(null, { status: 503 });
+        };
+        assert.deepEqual(await dispatchPendingAlerts(), { sent: 0 });
+        const disabled = await getAlertConfigSummary();
+        assert.equal(disabled.enabled, false);
+        assert.equal(disabled.lastError, null);
+        assert.equal(disabled.lastDispatchedAt, null);
+
+        const replacement = {
+          ...original,
+          webhookUrl: "https://replacement.example.com/topic",
+        };
+        await saveAlertConfig(next);
+        globalThis.fetch = async (url) => {
+          assert.equal(String(url), next.webhookUrl);
+          await saveAlertConfig(replacement);
+          return new Response(null, { status: 204 });
+        };
+        assert.deepEqual(await dispatchPendingAlerts(), { sent: 1 });
+        const replaced = await getAlertConfigSummary();
+        assert.equal(replaced.webhookHost, "replacement.example.com");
+        assert.equal(replaced.lastDispatchedAt, null);
+
+        globalThis.fetch = async (url) => {
+          assert.equal(String(url), replacement.webhookUrl);
+          return new Response(null, { status: 204 });
+        };
+        assert.deepEqual(await dispatchPendingAlerts(), { sent: 1 });
+        assert.deepEqual(await dispatchPendingAlerts(), { sent: 0 });
+
+        globalThis.fetch = async (url) => {
+          assert.equal(String(url), replacement.webhookUrl);
+          await saveAlertConfig({ ...original, clearWebhook: true });
+          return new Response(null, { status: 503 });
+        };
+        await assert.rejects(sendTestAlert(), /HTTP 503/);
+        const cleared = await getAlertConfigSummary();
+        assert.equal(cleared.hasWebhook, false);
+        assert.equal(cleared.enabled, false);
+        assert.equal(cleared.lastDispatchedAt, null);
+        assert.equal(cleared.lastError, null);
+      } finally {
+        globalThis.fetch = fetch;
+        await query(
+          "DELETE FROM settings WHERE key IN ('alerts:config','alerts:sent')",
+        );
+      }
+    },
+  );
+
+  await check(
     "ignoring accounts hides stored transactions and totals reversibly",
     async () => {
       const { transactionList, transactionFilters, applicationState } =

@@ -128,6 +128,7 @@ export async function writeBackup(
 function defaultBackupSchedule(): BackupScheduleStatus {
   return {
     frequency: "off",
+    enabledAt: null,
     retentionCount: DEFAULT_BACKUP_RETENTION,
     lastBackupAt: null,
     lastBackupFile: null,
@@ -147,6 +148,7 @@ function normalizeBackupSchedule(raw: unknown): BackupScheduleStatus {
       obj.frequency === "daily" || obj.frequency === "weekly"
         ? obj.frequency
         : "off",
+    enabledAt: typeof obj.enabledAt === "string" ? obj.enabledAt : null,
     retentionCount:
       typeof obj.retentionCount === "number" &&
       Number.isInteger(obj.retentionCount)
@@ -204,10 +206,23 @@ export async function saveBackupSchedule(input: {
   frequency: BackupFrequency;
   retentionCount: number;
 }): Promise<BackupScheduleStatus> {
-  return updateBackupSchedule({
+  const settings = {
     frequency: input.frequency,
     retentionCount: Math.min(90, Math.max(1, Math.round(input.retentionCount))),
-  });
+    enabledAt: input.frequency === "off" ? null : new Date().toISOString(),
+  };
+  const [row] = await query<{ value: unknown }>(
+    `INSERT INTO settings(key,value) VALUES($1,$2)
+     ON CONFLICT(key) DO UPDATE SET value=(CASE WHEN jsonb_typeof(settings.value)='object' THEN settings.value ELSE '{}'::jsonb END) || excluded.value ||
+       CASE WHEN settings.value->>'frequency' IN ('daily','weekly')
+              AND excluded.value->>'frequency' <> 'off'
+            THEN jsonb_build_object('enabledAt', settings.value->>'enabledAt')
+            ELSE '{}'::jsonb END,
+       updated_at=now()
+     RETURNING value`,
+    [BACKUP_SCHEDULE_KEY, JSON.stringify(settings)],
+  );
+  return normalizeBackupSchedule(row.value);
 }
 
 export async function pruneBackupDirectory(

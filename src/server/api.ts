@@ -128,6 +128,7 @@ import {
 import {
   getActiveAlerts,
   getAlertConfigSummary,
+  getOperationsHealth,
   saveAlertConfig,
   sendTestAlert,
 } from "./alerts";
@@ -163,6 +164,10 @@ async function handlePublicApi(request: NextRequest, route: string) {
   if (route === "health" && method === "GET") {
     await query("SELECT 1");
     return json({ ok: true });
+  }
+  if (route === "health/operations" && method === "GET") {
+    const health = await getOperationsHealth();
+    return json(health, health.ok ? 200 : 503);
   }
   if (route === "inbound/email" && method === "POST") {
     const token =

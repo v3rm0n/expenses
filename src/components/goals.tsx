@@ -1,5 +1,6 @@
 "use client";
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { useSearchParams } from "next/navigation";
 import { Plus, RotateCcw, Trash2 } from "lucide-react";
 import { decimalMoney, formatMoney, parseMoney } from "../lib/money";
 import { monthLabel } from "../lib/dates";
@@ -193,6 +194,12 @@ function PlanForm({
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
   const lastQueuedSeq = useRef(0);
+  const search = useSearchParams();
+  const targetCategory =
+    search.get("month") === ctx.month && search.get("currency") === ctx.currency
+      ? search.get("category")
+      : null;
+  const targetBudgetRef = useRef<HTMLSelectElement | null>(null);
   const matchByBillId = useMemo(
     () => new Map(billMatches.map((item) => [item.billId, item])),
     [billMatches],
@@ -207,6 +214,12 @@ function PlanForm({
     if (saved?.paymentId === bill.paymentId && match?.transactionId)
       claimedPayments.set(match.transactionId, bill.id);
   }
+
+  useEffect(() => {
+    if (!targetCategory) return;
+    targetBudgetRef.current?.focus({ preventScroll: true });
+    targetBudgetRef.current?.scrollIntoView({ block: "center" });
+  }, [targetCategory]);
 
   useEffect(() => {
     onDraftMatchKeysChange(
@@ -468,6 +481,11 @@ function PlanForm({
                 <label>
                   Category
                   <select
+                    ref={
+                      row.categoryId === targetCategory
+                        ? targetBudgetRef
+                        : undefined
+                    }
                     aria-label={`Budget category ${index + 1}`}
                     value={row.categoryId}
                     onChange={(event) =>

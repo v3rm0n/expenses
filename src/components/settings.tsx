@@ -1,7 +1,7 @@
 "use client";
 import { ISODateInput } from "./iso-date-input";
 import { useSearchParams } from "next/navigation";
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
   Landmark,
   ArrowUpRight,
@@ -1662,6 +1662,7 @@ function AlertsSettingsPanel({ context: ctx }: { context: AppContext }) {
   const [consent, setConsent] = useState(true);
   const [sync, setSync] = useState(true);
   const [worker, setWorker] = useState(true);
+  const [backup, setBackup] = useState(true);
   const [budget, setBudget] = useState(true);
   const [budgetThresholdPercent, setBudgetThresholdPercent] = useState(85);
   const [initialized, setInitialized] = useState(false);
@@ -1676,6 +1677,7 @@ function AlertsSettingsPanel({ context: ctx }: { context: AppContext }) {
     setConsent(cfg.categories.consent);
     setSync(cfg.categories.sync);
     setWorker(cfg.categories.worker);
+    setBackup(cfg.categories.backup);
     setBudget(cfg.categories.budget);
     setBudgetThresholdPercent(cfg.budgetThresholdPercent);
     setInitialized(true);
@@ -1691,7 +1693,7 @@ function AlertsSettingsPanel({ context: ctx }: { context: AppContext }) {
         format,
         webhookUrl: webhookUrl.trim() || undefined,
         token: token.trim() || undefined,
-        categories: { consent, sync, worker, budget },
+        categories: { consent, sync, worker, backup, budget },
         budgetThresholdPercent,
       });
       setWebhookUrl("");
@@ -1727,7 +1729,7 @@ function AlertsSettingsPanel({ context: ctx }: { context: AppContext }) {
         enabled,
         format,
         clearToken: true,
-        categories: { consent, sync, worker, budget },
+        categories: { consent, sync, worker, backup, budget },
         budgetThresholdPercent,
       });
       setToken("");
@@ -1859,6 +1861,15 @@ function AlertsSettingsPanel({ context: ctx }: { context: AppContext }) {
               <label className="checkbox">
                 <input
                   type="checkbox"
+                  checked={backup}
+                  onChange={(e) => setBackup(e.target.checked)}
+                  disabled={busy}
+                />
+                Scheduled backup health
+              </label>
+              <label className="checkbox">
+                <input
+                  type="checkbox"
                   checked={budget}
                   onChange={(e) => setBudget(e.target.checked)}
                   disabled={busy}
@@ -1905,6 +1916,14 @@ function AlertsSettingsPanel({ context: ctx }: { context: AppContext }) {
 }
 
 function BackupSchedulePanel({ context: ctx }: { context: AppContext }) {
+  const showBackups = useSearchParams().get("section") === "backups";
+  const panelRef = useRef<HTMLElement | null>(null);
+  useEffect(() => {
+    if (!showBackups) return;
+    panelRef.current?.focus({ preventScroll: true });
+    panelRef.current?.scrollIntoView({ block: "start" });
+  }, [showBackups]);
+
   const backup = useData<BackupScheduleStatus>(
     "settings/backup",
     ctx.revision,
@@ -1964,7 +1983,12 @@ function BackupSchedulePanel({ context: ctx }: { context: AppContext }) {
   };
 
   return (
-    <section className="panel">
+    <section
+      className="panel"
+      ref={panelRef}
+      tabIndex={-1}
+      aria-label="Scheduled backups"
+    >
       <SectionTitle
         title="Scheduled backups"
         description="Run encrypted backups automatically and keep the latest scheduled archives."

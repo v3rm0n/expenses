@@ -211,7 +211,6 @@ export default function ExpenseApp() {
           setAuthenticated(true);
           setNeedsSetup(false);
           refresh();
-          router.replace("/");
         }}
       />
     );
@@ -624,7 +623,7 @@ function OperationalAlertBanner({
 
   return (
     <section
-      className={`alert-banner ${severityClass}`}
+      className={`alert-banner ${severityClass}${expanded ? " expanded" : ""}`}
       role={top.severity === "critical" ? "alert" : "status"}
       aria-label="Operational alerts"
     >
@@ -645,17 +644,16 @@ function OperationalAlertBanner({
             Open
             <ArrowRight size={14} />
           </button>
-          {restCount > 0 && (
-            <button
-              type="button"
-              className="alert-banner-toggle"
-              aria-expanded={expanded}
-              onClick={() => setExpanded((value) => !value)}
-            >
-              +{restCount} more
-              {expanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
-            </button>
-          )}
+          <button
+            type="button"
+            className={`alert-banner-toggle${restCount ? "" : " alert-banner-toggle-detail"}`}
+            aria-label={restCount ? undefined : "Alert details"}
+            aria-expanded={expanded}
+            onClick={() => setExpanded((value) => !value)}
+          >
+            {restCount > 0 && `+${restCount} more`}
+            {expanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+          </button>
           {top.severity !== "critical" && (
             <button
               type="button"

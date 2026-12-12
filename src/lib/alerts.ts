@@ -1,7 +1,7 @@
 import { formatMoney } from "./money";
 
 export type AlertSeverity = "critical" | "warning" | "info";
-export type AlertCategory = "consent" | "sync" | "worker" | "budget";
+export type AlertCategory = "consent" | "sync" | "worker" | "backup" | "budget";
 export type WebhookFormat = "generic" | "ntfy";
 export type BackupFrequency = "off" | "daily" | "weekly";
 
@@ -19,6 +19,7 @@ export type AlertCategoriesConfig = {
   consent: boolean;
   sync: boolean;
   worker: boolean;
+  backup: boolean;
   budget: boolean;
 };
 
@@ -44,6 +45,7 @@ export type SentAlertMap = Record<string, SentAlertRecord>;
 
 export type BackupScheduleStatus = {
   frequency: BackupFrequency;
+  enabledAt: string | null;
   retentionCount: number;
   lastBackupAt: string | null;
   lastBackupFile: string | null;
@@ -52,6 +54,11 @@ export type BackupScheduleStatus = {
   lastError: string | null;
   lastAutomaticFailureAt: string | null;
 };
+
+type BackupHealthInput = Pick<
+  BackupScheduleStatus,
+  "frequency" | "enabledAt" | "lastBackupAt" | "lastStatus"
+>;
 
 export type BankConnectionHealth = {
   id: string;
@@ -75,6 +82,7 @@ export type AlertEvaluationInput = {
   lidlError: string | null;
   lidlEnabled: boolean;
   workerAt: string | null;
+  backup: BackupHealthInput;
   failedEmailsCount: number;
   budgets: BudgetUsageItem[];
 };
@@ -82,6 +90,7 @@ export type AlertEvaluationInput = {
 export const DEFAULT_BUDGET_THRESHOLD_PERCENT = 85;
 export const DEFAULT_ALERT_COOLDOWN_MS = 24 * 60 * 60 * 1000;
 export const WORKER_STALE_MS = 10 * 60 * 1000;
+const BACKUP_GRACE_MS = 30 * 60 * 1000;
 export const CONSENT_WARNING_DAYS = 10;
 export const DEFAULT_BACKUP_RETENTION = 7;
 
@@ -89,6 +98,7 @@ export const DEFAULT_ALERT_CATEGORIES: AlertCategoriesConfig = {
   consent: true,
   sync: true,
   worker: true,
+  backup: true,
   budget: true,
 };
 
@@ -100,10 +110,34 @@ const SEVERITY_RANK: Record<AlertSeverity, number> = {
 
 const CATEGORY_ORDER: Record<AlertCategory, number> = {
   worker: 0,
-  consent: 1,
-  sync: 2,
-  budget: 3,
+  backup: 1,
+  consent: 2,
+  sync: 3,
+  budget: 4,
 };
+
+export function workerHealth(workerAt: string | null, now: Date) {
+  if (!workerAt) return "missing";
+  const timestamp = Date.parse(workerAt);
+  return Number.isFinite(timestamp) &&
+    now.valueOf() - timestamp <= WORKER_STALE_MS
+    ? "ok"
+    : "stale";
+}
+
+export function backupHealth(schedule: BackupHealthInput, now: Date) {
+  if (schedule.frequency === "off") return "off";
+  if (schedule.lastStatus === "error") return "failed";
+  const afterGrace = new Date(now.valueOf() - BACKUP_GRACE_MS);
+  if (
+    schedule.lastBackupAt &&
+    Number.isFinite(Date.parse(schedule.lastBackupAt))
+  ) {
+    return isBackupDue(schedule, afterGrace) ? "overdue" : "ok";
+  }
+  const enabledAt = Date.parse(schedule.enabledAt ?? "");
+  return enabledAt > afterGrace.valueOf() ? "ok" : "overdue";
+}
 
 export function severityRank(severity: AlertSeverity): number {
   return SEVERITY_RANK[severity];
@@ -127,7 +161,8 @@ export function evaluateAlerts(
   const alerts: OperationalAlert[] = [];
 
   // 1. Background worker heartbeat
-  if (!input.workerAt) {
+  const worker = workerHealth(input.workerAt, now);
+  if (worker === "missing") {
     alerts.push({
       id: "worker:missing",
       fingerprint: "worker:stale",
@@ -138,24 +173,42 @@ export function evaluateAlerts(
         "Start the background worker to enable automatic bank syncs, email parsing, and scheduled backups.",
       href: "/settings",
     });
-  } else {
-    const workerMs = new Date(input.workerAt).valueOf();
-    if (!Number.isFinite(workerMs) || nowMs - workerMs > WORKER_STALE_MS) {
-      const minutes = Number.isFinite(workerMs)
-        ? Math.max(1, Math.round((nowMs - workerMs) / 60000))
-        : null;
-      alerts.push({
-        id: "worker:stale",
-        fingerprint: "worker:stale",
-        severity: "critical",
-        category: "worker",
-        title: "Background worker heartbeat is stale",
-        detail: minutes
-          ? `Last worker heartbeat was ${minutes} minutes ago. Automatic imports and scheduled backups may be paused.`
-          : "Last worker heartbeat timestamp is invalid. Check the background worker service.",
-        href: "/settings",
-      });
-    }
+  } else if (worker === "stale") {
+    const workerMs = Date.parse(input.workerAt ?? "");
+    const minutes = Number.isFinite(workerMs)
+      ? Math.max(1, Math.round((nowMs - workerMs) / 60000))
+      : null;
+    alerts.push({
+      id: "worker:stale",
+      fingerprint: "worker:stale",
+      severity: "critical",
+      category: "worker",
+      title: "Background worker heartbeat is stale",
+      detail: minutes
+        ? `Last worker heartbeat was ${minutes} minutes ago. Automatic imports and scheduled backups may be paused.`
+        : "Last worker heartbeat timestamp is invalid. Check the background worker service.",
+      href: "/settings",
+    });
+  }
+
+  const backup = backupHealth(input.backup, now);
+  if (backup === "failed" || backup === "overdue") {
+    const fingerprint = `backup:${input.backup.lastBackupAt ?? input.backup.enabledAt ?? "first"}`;
+    alerts.push({
+      id: `${fingerprint}:${backup}`,
+      fingerprint,
+      severity: backup === "failed" ? "critical" : "warning",
+      category: "backup",
+      title:
+        backup === "failed"
+          ? "Scheduled backup failed"
+          : "Scheduled backup is overdue",
+      detail:
+        backup === "failed"
+          ? "Review the backup error and run a retry in Settings."
+          : "Check the background worker and run an encrypted backup in Settings.",
+      href: "/settings?section=backups",
+    });
   }
 
   // 2. Bank consents and sync errors
@@ -232,6 +285,12 @@ export function evaluateAlerts(
     if (item.budgetAmount <= 0 || item.spentAmount <= 0) continue;
     const ratio = item.spentAmount / item.budgetAmount;
     const percent = Math.round(ratio * 100);
+    const params = new URLSearchParams({
+      month: item.month,
+      currency: item.currency,
+      category: item.categoryId,
+    });
+    const href = `/goals?${params}`;
     if (item.spentAmount > item.budgetAmount) {
       alerts.push({
         id: `budget:${item.month}:${item.currency}:${item.categoryId}:over`,
@@ -240,7 +299,7 @@ export function evaluateAlerts(
         category: "budget",
         title: `${item.categoryName} exceeded budget (${percent}%)`,
         detail: `${formatMoney(item.spentAmount, item.currency)} spent of ${formatMoney(item.budgetAmount, item.currency)} planned for ${item.month}.`,
-        href: "/",
+        href,
       });
     } else if (percent >= threshold) {
       alerts.push({
@@ -250,7 +309,7 @@ export function evaluateAlerts(
         category: "budget",
         title: `${item.categoryName} at ${percent}% of ${item.month} budget`,
         detail: `${formatMoney(item.spentAmount, item.currency)} spent of ${formatMoney(item.budgetAmount, item.currency)} planned.`,
-        href: "/",
+        href,
       });
     }
   }
@@ -430,7 +489,7 @@ export function maskWebhookUrl(rawUrl: string): {
 
 function sanitizeHeaderValue(value: string): string {
   return value
-    .replace(/[\r\n]+/g, " ")
+    .replace(/[^\x20-\x7e]+/g, " ")
     .trim()
     .slice(0, 200);
 }
@@ -463,6 +522,8 @@ export function formatWebhookRequest(
     token && token.trim() ? { Authorization: `Bearer ${token.trim()}` } : {};
 
   if (format === "ntfy") {
+    const headerTitle = `Expenses: ${title}`;
+    const safeTitle = sanitizeHeaderValue(headerTitle);
     const priority =
       severity === "critical"
         ? "high"
@@ -472,12 +533,15 @@ export function formatWebhookRequest(
     return {
       headers: {
         "Content-Type": "text/plain; charset=utf-8",
-        Title: sanitizeHeaderValue(`Expenses: ${title}`),
+        Title: safeTitle === headerTitle ? safeTitle : "Expenses notification",
         Priority: priority,
         Click: targetUrl,
         ...authHeader,
       },
-      body: detail || title,
+      body:
+        safeTitle !== headerTitle && sorted.length === 1 && detail
+          ? `${title}\n\n${detail}`
+          : detail || title,
     };
   }
 

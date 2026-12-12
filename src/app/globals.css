@@ -3646,6 +3646,53 @@ input[type="color"]::-webkit-color-swatch {
   padding: 4px;
 }
 
+.alert-banner-toggle-detail {
+  display: none;
+}
+
+@media (max-width: 780px) {
+  .alert-banner {
+    margin-bottom: 8px;
+  }
+
+  .alert-banner-main {
+    flex-wrap: nowrap;
+    gap: 6px;
+    padding: 2px 6px 2px 8px;
+  }
+
+  .alert-banner-main .alert-banner-copy {
+    flex: 1;
+    overflow-wrap: anywhere;
+  }
+
+  .alert-banner:not(.expanded) .alert-banner-main .alert-banner-copy span {
+    display: none;
+  }
+
+  .alert-banner:not(.expanded) .alert-banner-main strong {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    overflow: hidden;
+  }
+
+  .alert-banner-main .alert-banner-actions {
+    gap: 0;
+  }
+
+  .alert-banner-main button {
+    min-height: 36px;
+    padding-inline: 5px;
+  }
+
+  .alert-banner-toggle-detail {
+    display: inline-flex;
+    min-width: 32px;
+    justify-content: center;
+  }
+}
+
 .alert-banner-list {
   list-style: none;
   margin: 0;

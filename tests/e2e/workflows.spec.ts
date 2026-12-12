@@ -1,5 +1,8 @@
+import { e2eOrigin } from "../../scripts/e2e-config";
 import { test, expect, type Cookie, type Page } from "@playwright/test";
 import { decimalMoney } from "../../src/lib/money";
+import { emptyPlan } from "../../src/lib/spending-plan";
+import type { OperationalAlert } from "../../src/lib/alerts";
 import { randomUUID } from "node:crypto";
 import { mkdir } from "node:fs/promises";
 import {
@@ -17,7 +20,7 @@ async function signInOwner(page: Page) {
     const response = await page.request.post(
       status.needsSetup ? "/api/auth/setup" : "/api/auth/login",
       {
-        headers: { Origin: "http://127.0.0.1:4318" },
+        headers: { Origin: e2eOrigin },
         data: status.needsSetup
           ? {
               name: "Test owner",
@@ -250,7 +253,7 @@ test("authentication, CSRF, email bearer token and idempotent cash imports", asy
     (
       await request.post("/api/auth/login", {
         data: { password },
-        headers: { Origin: "http://127.0.0.1:4318" },
+        headers: { Origin: e2eOrigin },
       })
     ).status(),
   ).toBe(200);
@@ -260,7 +263,7 @@ test("authentication, CSRF, email bearer token and idempotent cash imports", asy
     expect(
       (
         await request.post(route, {
-          headers: { Origin: "http://127.0.0.1:4318" },
+          headers: { Origin: e2eOrigin },
           data: {},
         })
       ).status(),
@@ -285,7 +288,7 @@ test("authentication, CSRF, email bearer token and idempotent cash imports", asy
   const send = () =>
     request.post("/api/transactions", {
       data: payload,
-      headers: { Origin: "http://127.0.0.1:4318" },
+      headers: { Origin: e2eOrigin },
     });
   const first = await send(),
     second = await send();
@@ -321,7 +324,7 @@ test("authentication, CSRF, email bearer token and idempotent cash imports", asy
           password,
           token: "expenses-test-setup-token-only",
         },
-        headers: { Origin: "http://127.0.0.1:4318" },
+        headers: { Origin: e2eOrigin },
       })
     ).status(),
   ).toBe(409);
@@ -330,7 +333,7 @@ test("authentication, CSRF, email bearer token and idempotent cash imports", asy
 test("goals preserve contribution history and fit a phone", async ({
   page,
 }) => {
-  const headers = { Origin: "http://127.0.0.1:4318" };
+  const headers = { Origin: e2eOrigin };
   expect(
     (
       await page.request.post("/api/auth/login", {
@@ -409,7 +412,7 @@ test("goals preserve contribution history and fit a phone", async ({
 test("filters survive detail navigation, CSV matches results, and mobile amounts stay visible", async ({
   page,
 }) => {
-  const headers = { Origin: "http://127.0.0.1:4318" };
+  const headers = { Origin: e2eOrigin };
   await signInOwner(page);
   const today = new Intl.DateTimeFormat("sv-SE", {
     timeZone: "Europe/Tallinn",
@@ -525,7 +528,7 @@ test("filters survive detail navigation, CSV matches results, and mobile amounts
 test("Lidl connection settings keep passwords private and support pause and disconnect", async ({
   page,
 }) => {
-  const headers = { Origin: "http://127.0.0.1:4318" };
+  const headers = { Origin: e2eOrigin };
   await page.request.post("/api/auth/login", { data: { password }, headers });
   await page.goto("/settings");
   await page
@@ -570,7 +573,7 @@ test("Lidl connection settings keep passwords private and support pause and disc
 test("bulk categorization spans history, keeps each amount and preserves manual corrections", async ({
   page,
 }) => {
-  const headers = { Origin: "http://127.0.0.1:4318" };
+  const headers = { Origin: e2eOrigin };
   await page.request.post("/api/auth/login", { data: { password }, headers });
   const merchant = `Bulk test ${randomUUID().slice(0, 8)}`;
   const create = async (
@@ -742,7 +745,7 @@ test("bulk categorization spans history, keeps each amount and preserves manual 
 test("receipt-not-required toggle persists, adjusts coverage and preserves classification", async ({
   page,
 }) => {
-  const headers = { Origin: "http://127.0.0.1:4318" };
+  const headers = { Origin: e2eOrigin };
   await page.request.post("/api/auth/login", { headers, data: { password } });
   const merchant = `No receipt ${randomUUID().slice(0, 8)}`;
   const response = await page.request.post("/api/transactions", {
@@ -815,7 +818,7 @@ test("receipt coverage shows partially linked payments and a note keeps automati
   page,
 }) => {
   await signInOwner(page);
-  const headers = { Origin: "http://127.0.0.1:4318" };
+  const headers = { Origin: e2eOrigin };
   const prefix = randomUUID().slice(0, 8);
   const post = async (path: string, data: object) => {
     const response = await page.request.post(`/api/${path}`, { headers, data });
@@ -951,7 +954,7 @@ test("receipt coverage shows partially linked payments and a note keeps automati
 test("guided period review saves, skips, imports receipts and resumes the current transaction", async ({
   page,
 }) => {
-  const headers = { Origin: "http://127.0.0.1:4318" };
+  const headers = { Origin: e2eOrigin };
   await page.request.post("/api/auth/login", { headers, data: { password } });
   const prefix = randomUUID().slice(0, 8);
   const create = async (
@@ -1316,7 +1319,7 @@ test("Amazon shortcut reports expired logins and stops on invalid invoice respon
 test("bulk receipt requirements update selected and similar payments without changing categories", async ({
   page,
 }) => {
-  const headers = { Origin: "http://127.0.0.1:4318" };
+  const headers = { Origin: e2eOrigin };
   await page.request.post("/api/auth/login", { headers, data: { password } });
   const merchant = `Receipt bulk ${randomUUID().slice(0, 8)}`;
   const create = async (
@@ -1458,7 +1461,7 @@ test("account nicknames persist and appear in filters, lists and transaction det
   page,
 }) => {
   await page.context().addCookies(ownerCookies);
-  const headers = { Origin: "http://127.0.0.1:4318" };
+  const headers = { Origin: e2eOrigin };
   const today = new Intl.DateTimeFormat("sv-SE", {
     timeZone: "Europe/Tallinn",
   }).format(new Date());
@@ -1544,7 +1547,7 @@ test("spending analysis supports one to twelve months, cumulative net cash flow 
   page,
 }) => {
   const password = "only-for-isolated-test-db";
-  const headers = { Origin: "http://127.0.0.1:4318" };
+  const headers = { Origin: e2eOrigin };
   const status = await signInOwner(page);
   const create = async (
     date: string,
@@ -1859,7 +1862,7 @@ test("spending analysis supports one to twelve months, cumulative net cash flow 
 test("uncategorized receipt rows offer popular categories and save only the chosen item", async ({
   page,
 }) => {
-  const headers = { Origin: "http://127.0.0.1:4318" };
+  const headers = { Origin: e2eOrigin };
   const status = await signInOwner(page);
   await page.goto("/receipts");
   await page.getByLabel("Receipt files").setInputFiles({
@@ -2007,7 +2010,7 @@ test("uncategorized receipt rows offer popular categories and save only the chos
 test("invalid receipts can be deleted with confirmation while linked payments remain", async ({
   page,
 }) => {
-  const headers = { Origin: "http://127.0.0.1:4318" };
+  const headers = { Origin: e2eOrigin };
   await signInOwner(page);
   const upload = async (invalid: boolean) => {
     const text = receiptText("Rimi", `DELETE-${randomUUID()}`, "01.04.2026");
@@ -2051,7 +2054,7 @@ test("invalid receipts can be deleted with confirmation while linked payments re
   );
   page.once("dialog", (dialog) => dialog.accept());
   await button.click();
-  await expect(page).toHaveURL(`http://127.0.0.1:4318${returnTo}`);
+  await expect(page).toHaveURL(`${e2eOrigin}${returnTo}`);
   expect((await page.request.get(`/api/receipts/${invalidId}`)).status()).toBe(
     404,
   );
@@ -2087,7 +2090,7 @@ test("invalid receipts can be deleted with confirmation while linked payments re
 test("settings control the inclusive import start date and remove older records", async ({
   page,
 }) => {
-  const headers = { Origin: "http://127.0.0.1:4318" };
+  const headers = { Origin: e2eOrigin };
   await signInOwner(page);
   expect(
     (
@@ -2187,7 +2190,7 @@ test("merchant groups can be created, edited and undone in Settings", async ({
   page,
 }) => {
   await signInOwner(page);
-  const headers = { Origin: "http://127.0.0.1:4318" };
+  const headers = { Origin: e2eOrigin };
   for (const merchant of ["Alias Branch One", "Alias Branch Two"]) {
     const response = await page.request.post("/api/transactions", {
       headers,
@@ -2278,13 +2281,127 @@ test("merchant groups can be created, edited and undone in Settings", async ({
   expect(search.count).toBe(2);
 });
 
+test("a budget alert fits above phone transactions and opens its own category", async ({
+  page,
+}) => {
+  await signInOwner(page);
+  const headers = { Origin: e2eOrigin };
+  const date = new Intl.DateTimeFormat("sv-SE", {
+    timeZone: "Europe/Tallinn",
+  }).format(new Date());
+  const month = date.slice(0, 7);
+  const currency = "CAD";
+  const merchant = `Budget alert fixture ${randomUUID()}`;
+  const transactions: string[] = [];
+  const savePlan = (plan: ReturnType<typeof emptyPlan>) =>
+    page.request.post("/api/spending-plan", {
+      headers,
+      data: { month, currency, plan },
+    });
+
+  try {
+    for (const [entryCurrency, entryDate] of [
+      [currency, date],
+      ["EUR", "2040-01-15"],
+    ]) {
+      const response = await page.request.post("/api/transactions", {
+        headers,
+        data: {
+          merchant,
+          amount: "20",
+          currency: entryCurrency,
+          date: entryDate,
+          category: "groceries",
+          kind: "expense",
+          idempotencyKey: randomUUID(),
+        },
+      });
+      expect(response.status()).toBe(201);
+      transactions.push((await response.json()).id);
+    }
+
+    expect(
+      (
+        await savePlan({
+          ...emptyPlan(),
+          budgets: [
+            { categoryId: "restaurants", amount: 1000, flexible: true },
+            { categoryId: "groceries", amount: 1000, flexible: true },
+          ],
+        })
+      ).ok(),
+    ).toBe(true);
+    const destination = `/goals?month=${month}&currency=${currency}&category=groceries`;
+    const { alerts }: { alerts: OperationalAlert[] } = await (
+      await page.request.get("/api/alerts")
+    ).json();
+    const seeded = alerts.filter((alert) => alert.href === destination);
+    expect(seeded).toHaveLength(1);
+    expect(seeded[0].severity).toBe("critical");
+
+    // Keep alerts from other tests out of this mobile layout case.
+    await page.route("**/api/state", async (route) => {
+      const response = await route.fetch();
+      const state = await response.json();
+      await route.fulfill({
+        response,
+        json: {
+          ...state,
+          alerts: state.alerts.filter(
+            (alert: OperationalAlert) => alert.href === destination,
+          ),
+        },
+      });
+    });
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto(
+      `/transactions?month=2040-01&currency=EUR&search=${encodeURIComponent(merchant)}`,
+    );
+    const banner = page.getByRole("alert", { name: "Operational alerts" });
+    await expect(banner).toContainText("Groceries exceeded budget");
+    const transaction = page.locator(".entry-table tbody tr");
+    await expect(transaction).toHaveCount(1);
+    expect(
+      await transaction.evaluate((row) => row.getBoundingClientRect().top),
+    ).toBeLessThan(500);
+    await banner.getByRole("button", { name: "Alert details" }).click();
+    await expect(banner.getByText(/spent of/)).toBeVisible();
+    await banner.getByRole("button", { name: "Open", exact: true }).click();
+    await expect(page).toHaveURL(destination);
+    await expect(page.getByLabel("Budget category 2")).toBeFocused();
+    await expect(page.getByLabel("Budget category 2")).toHaveValue("groceries");
+
+    // A webhook opens a fresh browser session without the owner's cookie.
+    await page.context().clearCookies();
+    await page.goto(destination);
+    await page.getByLabel("Password", { exact: true }).fill(password);
+    await page.getByRole("button", { name: "Sign in" }).click();
+    await expect(page).toHaveURL(destination);
+    await expect(page.getByLabel("Budget category 2")).toBeFocused();
+  } finally {
+    await savePlan(emptyPlan());
+    await Promise.all(
+      transactions.map((id) =>
+        page.request.delete(`/api/transactions/${id}`, { headers }),
+      ),
+    );
+  }
+});
+
 test("mobile navigation, compact filters and sheets keep phone workflows usable", async ({
   page,
 }) => {
   const errors: string[] = [];
   page.on("pageerror", (error) => errors.push(error.message));
-  const headers = { Origin: "http://127.0.0.1:4318" };
+  const headers = { Origin: e2eOrigin };
   const status = await signInOwner(page);
+  await page.route("**/api/state", async (route) => {
+    const response = await route.fetch();
+    await route.fulfill({
+      response,
+      json: { ...(await response.json()), alerts: [] },
+    });
+  });
   const prefix = `Mobile purchase ${randomUUID().slice(0, 8)}`;
   const date = "2040-01-15";
   for (const [suffix, category] of [
@@ -2318,6 +2435,7 @@ test("mobile navigation, compact filters and sheets keep phone workflows usable"
     navigation.getByRole("button", { name: "Transactions", exact: true }),
   ).toHaveAttribute("aria-current", "page");
   await expect(page.locator(".entry-table tbody tr")).toHaveCount(2);
+  await expect(page.getByLabel("Operational alerts")).toHaveCount(0);
   await expect(page.getByLabel("Filter category")).toBeHidden();
   await expect(
     page.getByRole("button", { name: "Require receipts", exact: true }),
@@ -2539,7 +2657,7 @@ test("double-entry journals and opening balances remain balanced through the UI"
 }) => {
   await signInOwner(page);
   const response = await page.request.post("/api/transactions", {
-    headers: { Origin: "http://127.0.0.1:4318" },
+    headers: { Origin: e2eOrigin },
     data: {
       merchant: "Accounting regression purchase",
       date: "2026-01-02",
@@ -2604,13 +2722,13 @@ test("double-entry journals and opening balances remain balanced through the UI"
     ).toBe(cash.balance - cash.opening_balance + 10000);
     expect(after.debit).toBe(after.credit);
     const invalid = await page.request.post("/api/accounting/opening-balance", {
-      headers: { Origin: "http://127.0.0.1:4318" },
+      headers: { Origin: e2eOrigin },
       data: { accountId: cash.id, amount: "10.00", date: "2099-01-01" },
     });
     expect(invalid.status()).toBe(400);
   } finally {
     await page.request.post("/api/accounting/opening-balance", {
-      headers: { Origin: "http://127.0.0.1:4318" },
+      headers: { Origin: e2eOrigin },
       data: {
         accountId: cash.id,
         amount: decimalMoney(cash.opening_balance, "EUR"),
@@ -2618,7 +2736,7 @@ test("double-entry journals and opening balances remain balanced through the UI"
       },
     });
     await page.request.delete(`/api/transactions/${entry.id}`, {
-      headers: { Origin: "http://127.0.0.1:4318" },
+      headers: { Origin: e2eOrigin },
     });
   }
 });
@@ -2677,7 +2795,7 @@ test("advanced bookkeeping creates accounts, posts and edits split journals, and
   expect(
     (
       await page.request.post("/api/accounting/accounts", {
-        headers: { Origin: "http://127.0.0.1:4318" },
+        headers: { Origin: e2eOrigin },
         data: {
           code: "1101",
           name: "Advanced USD wallet",

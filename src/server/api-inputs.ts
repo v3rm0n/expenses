@@ -218,6 +218,7 @@ export const apiInputs = {
           consent: z.boolean(),
           sync: z.boolean(),
           worker: z.boolean(),
+          backup: z.boolean().optional(),
           budget: z.boolean(),
         })
         .strict(),

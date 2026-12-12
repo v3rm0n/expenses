@@ -1,9 +1,10 @@
+import { e2eOrigin } from "../../scripts/e2e-config";
 import { test, expect } from "@playwright/test";
 import { randomUUID } from "node:crypto";
 import { emptyPlan } from "../../src/lib/spending-plan";
 import { mkdir } from "node:fs/promises";
 
-const headers = { Origin: "http://127.0.0.1:4318" };
+const headers = { Origin: e2eOrigin };
 const password = "only-for-isolated-test-db";
 
 test("planning endpoints require an owner session and same-origin writes", async ({
