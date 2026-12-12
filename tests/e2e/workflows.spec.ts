@@ -811,6 +811,143 @@ test("receipt-not-required toggle persists, adjusts coverage and preserves class
   expect((await detail()).receipt_not_required).toBe(false);
 });
 
+test("receipt coverage shows partially linked payments and a note keeps automatic classification", async ({
+  page,
+}) => {
+  await signInOwner(page);
+  const headers = { Origin: "http://127.0.0.1:4318" };
+  const prefix = randomUUID().slice(0, 8);
+  const post = async (path: string, data: object) => {
+    const response = await page.request.post(`/api/${path}`, { headers, data });
+    expect(response.ok()).toBe(true);
+    return response.json();
+  };
+  const create = (merchant: string) =>
+    post("transactions", {
+      merchant,
+      amount: "5.10",
+      date: "2032-05-15",
+      currency: "EUR",
+      category: "groceries",
+      idempotencyKey: randomUUID(),
+    });
+  const merchant = `Rimi coverage ${prefix}`;
+  const { id } = await create(merchant);
+  const exempt = await create(`Exempt coverage ${prefix}`);
+  await post(`transactions/${exempt.id}/receipt-requirement`, {
+    receiptNotRequired: true,
+  });
+  await post(`transactions/${id}`, { kind: "expense", automatic: true });
+  const detail = async () =>
+    (await page.request.get(`/api/transactions/${id}`)).json();
+  const before = await detail();
+  await page.goto(`/transactions/${id}`);
+  await expect(
+    page.getByText("Saved mode · Automatic classification"),
+  ).toBeVisible();
+  await expect(page.getByLabel("Use automatic classification")).toBeChecked();
+  await page.getByLabel("Personal note").fill("Synthetic note");
+  await page.getByRole("button", { name: "Save changes", exact: true }).click();
+  await expect(page.getByRole("status")).toHaveText("Note saved.");
+  const after = await detail();
+  expect(after.note).toBe("Synthetic note");
+  expect(after.kind).toBe(before.kind);
+  expect(after.manual).toBe(false);
+  expect(after.allocations).toEqual(before.allocations);
+
+  const link = async (sequence: number, amount: string) => {
+    const response = await page.request.post("/api/receipts/upload", {
+      headers,
+      multipart: {
+        files: {
+          name: `coverage-${prefix}-${sequence}.txt`,
+          mimeType: "text/plain",
+          buffer: Buffer.from(
+            receiptText("Rimi", `COVERAGE-${prefix}-${sequence}`, "03.05.2032"),
+          ),
+        },
+      },
+    });
+    expect(response.ok()).toBe(true);
+    const receipt = (await response.json()).results[0].id;
+    await expect
+      .poll(
+        async () =>
+          (await (await page.request.get(`/api/receipts/${receipt}`)).json())
+            .status,
+      )
+      .toBe("ready");
+    await post(`receipts/${receipt}/link`, { transactionId: id, amount });
+  };
+  await link(1, "2.00");
+  const coveragePage = "/receipts?month=2032-05&currency=EUR";
+  await page.goto(coveragePage);
+  const coverage = page.locator(".receipt-coverage-summary");
+  await expect(coverage).toContainText(
+    "0 of 1 required payments complete (0%)",
+  );
+  await expect(coverage).toContainText("1 partial");
+  await expect(coverage).toContainText("1 exempt");
+  await page.getByRole("button", { name: "Find outstanding receipts" }).click();
+  await expect(page.getByLabel("Filter receipt status")).toHaveValue("missing");
+  await expect(page.getByLabel("Filter booking status")).toHaveValue("BOOK");
+  await expect(
+    page.getByRole("button", { name: new RegExp(merchant) }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: new RegExp(`Exempt coverage ${prefix}`) }),
+  ).toHaveCount(0);
+  await page.goto(
+    `/review?run=true&from=2032-05-01&to=2032-05-31&currency=EUR&transaction=${id}`,
+  );
+  await expect(page.locator(".review-checks")).toContainText(
+    "Receipt partially linked",
+  );
+  await link(2, "3.10");
+  await page.goto(coveragePage);
+  await expect(coverage).toContainText(
+    "1 of 1 required payments complete (100%)",
+  );
+  expect((await detail()).receipt_completeness).toBe("complete");
+
+  // The integration test seeds pending and invalid links. Use those API
+  // response states to exercise their rendering in the browser as well.
+  await page.route(
+    /\/api\/overview\?month=2032-05&currency=EUR$/,
+    async (route) => {
+      const response = await route.fetch();
+      await route.fulfill({
+        response,
+        json: {
+          ...(await response.json()),
+          receipt_count: 0,
+          receipt_invalid_count: 1,
+          receipt_pending_count: 1,
+        },
+      });
+    },
+  );
+  await page.reload();
+  await expect(coverage).toContainText("1 to validate");
+  await expect(coverage).toContainText("1 pending");
+  await page.route(`**/api/transactions/${id}`, async (route) => {
+    const response = await route.fetch();
+    await route.fulfill({
+      response,
+      json: {
+        ...(await response.json()),
+        receipt_completeness: "invalid",
+      },
+    });
+  });
+  await page.goto(
+    `/review?run=true&from=2032-05-01&to=2032-05-31&currency=EUR&transaction=${id}`,
+  );
+  await expect(page.locator(".review-checks")).toContainText(
+    "Receipt needs validation",
+  );
+});
+
 test("guided period review saves, skips, imports receipts and resumes the current transaction", async ({
   page,
 }) => {

@@ -9,6 +9,10 @@ import {
 } from "./transaction-review";
 import { transactionVisible, journalVisible } from "./account-visibility";
 import {
+  receiptCompletenessSql,
+  receiptOutstandingSql,
+} from "./receipt-completeness";
+import {
   earnSpendSummary,
   monthlyCoverage,
   completeCoverage,
@@ -57,19 +61,36 @@ export async function overview(
     refunds: number;
     income: number;
     expense_count: number;
-    receipt_count: number;
-    receipt_required_count: number;
-    receipt_excluded_count: number;
   }>(
     `SELECT count(*)::int AS transactions,
     coalesce(sum(-amount) FILTER(WHERE kind='expense'),0)::bigint AS gross_spending,
     coalesce(sum(amount) FILTER(WHERE kind='refund'),0)::bigint AS refunds,
     coalesce(sum(amount) FILTER(WHERE kind='income'),0)::bigint AS income,
-    count(*) FILTER(WHERE kind IN ('expense','refund'))::int AS expense_count,
-    count(*) FILTER(WHERE kind IN ('expense','refund') AND NOT receipt_not_required)::int AS receipt_required_count,
-    count(*) FILTER(WHERE kind IN ('expense','refund') AND receipt_not_required)::int AS receipt_excluded_count,
-    count(*) FILTER(WHERE kind IN ('expense','refund') AND NOT receipt_not_required AND EXISTS(SELECT 1 FROM receipt_payments p WHERE p.transaction_id=t.id))::int AS receipt_count
+    count(*) FILTER(WHERE kind IN ('expense','refund'))::int AS expense_count
     FROM ledger_transactions t WHERE status='BOOK' AND currency=$1 AND booked_at >= $2 AND booked_at < $3`,
+    [currency, from, to],
+  );
+  const [coverage] = await query<{
+    receipt_count: number;
+    receipt_required_count: number;
+    receipt_partial_count: number;
+    receipt_invalid_count: number;
+    receipt_excluded_count: number;
+    receipt_pending_count: number;
+  }>(
+    `SELECT count(*) FILTER(WHERE completeness='complete')::int AS receipt_count,
+      count(*) FILTER(WHERE completeness IN ('complete','missing','partial','invalid'))::int AS receipt_required_count,
+      count(*) FILTER(WHERE completeness='partial')::int AS receipt_partial_count,
+      count(*) FILTER(WHERE completeness='invalid')::int AS receipt_invalid_count,
+      count(*) FILTER(WHERE completeness='exempt')::int AS receipt_excluded_count,
+      count(*) FILTER(WHERE completeness='pending')::int AS receipt_pending_count
+    FROM (
+      SELECT ${receiptCompletenessSql} AS completeness FROM transactions t
+      WHERE t.status IN ('BOOK','PDNG') AND t.kind IN ('expense','refund')
+        AND t.currency=$1 AND ${transactionVisible}
+        AND coalesce(t.booked_at,t.value_at,t.created_at::date)>=$2
+        AND coalesce(t.booked_at,t.value_at,t.created_at::date)<$3
+    ) payments`,
     [currency, from, to],
   );
   const { investment, pension } = await contributionTotals(currency, from, to);
@@ -115,6 +136,7 @@ export async function overview(
     from,
     to,
     ...totals,
+    ...coverage,
     spending: totals.gross_spending - totals.refunds,
     net_cash_flow:
       totals.income -
@@ -394,13 +416,9 @@ export function transactionFilters(
       parseMoney(params.get("maximum")!, params.get("currency") || "EUR"),
     );
   if (params.get("receipt") === "missing")
-    conditions.push(
-      "NOT EXISTS(SELECT 1 FROM receipt_payments rp WHERE rp.transaction_id=t.id) AND t.kind IN ('expense','refund') AND NOT t.receipt_not_required",
-    );
+    conditions.push(receiptOutstandingSql);
   if (params.get("receipt") === "not_required")
-    conditions.push(
-      "t.receipt_not_required AND t.kind IN ('expense','refund')",
-    );
+    conditions.push(`${receiptCompletenessSql}='exempt'`);
   if (params.get("receipt") === "linked")
     conditions.push(
       "EXISTS(SELECT 1 FROM receipt_payments rp WHERE rp.transaction_id=t.id)",

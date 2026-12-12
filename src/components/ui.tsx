@@ -246,6 +246,17 @@ export type Entry = {
     currency: string;
   } | null;
   receipt_not_required: boolean;
+  receipt_completeness?:
+    | "not_applicable"
+    | "pending"
+    | "exempt"
+    | "missing"
+    | "partial"
+    | "invalid"
+    | "complete";
+  receipt_review_required?: boolean;
+  income_review_group_size?: number;
+  identifiable_income_sender?: boolean;
   forecast_excluded: boolean;
   allocations: Array<{
     category_id: string;

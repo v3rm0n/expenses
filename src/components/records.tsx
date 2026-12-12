@@ -171,7 +171,10 @@ export function TransactionsView({ context: ctx }: { context: AppContext }) {
     {
       key: "receipt",
       value: receipt,
-      label: `Receipt ${receipt.replaceAll("_", " ")}`,
+      label:
+        receipt === "missing"
+          ? "Receipt outstanding"
+          : `Receipt ${receipt.replaceAll("_", " ")}`,
     },
     {
       key: "status",
@@ -331,7 +334,7 @@ export function TransactionsView({ context: ctx }: { context: AppContext }) {
               >
                 <option value="">Any receipt status</option>
                 <option value="linked">Receipt linked</option>
-                <option value="missing">Receipt missing</option>
+                <option value="missing">Receipt outstanding</option>
                 <option value="not_required">Receipt not required</option>
               </select>
             </label>
@@ -674,6 +677,20 @@ function CashModal({
     </div>
   );
 }
+function categoryRows(entry: Entry) {
+  return entry.allocations.length
+    ? entry.allocations.map((a) => ({
+        category_id: a.category_id,
+        amount: decimalMoney(Number(a.amount), entry.currency),
+      }))
+    : [
+        {
+          category_id: "uncategorized",
+          amount: decimalMoney(-entry.amount, entry.currency),
+        },
+      ];
+}
+
 export function TransactionDetailView({
   context: ctx,
   id,
@@ -721,6 +738,10 @@ export function TransactionDetailView({
     rows.length === 1 &&
     kind === data?.kind &&
     ["expense", "refund"].includes(kind);
+  const savedNote = data?.note;
+  useEffect(() => {
+    if (savedNote !== undefined) setNote(savedNote);
+  }, [id, savedNote]);
   const similar = useData<{
     count: number;
     examples: Array<{
@@ -743,7 +764,7 @@ export function TransactionDetailView({
       const signature = JSON.stringify([
         data.id,
         data.kind,
-        data.note,
+        data.manual,
         data.allocations,
       ]);
       // A receipt action refreshes this record too. Keep unsaved category edits
@@ -754,21 +775,8 @@ export function TransactionDetailView({
       setIncludeManual(false);
       setSimilarPattern(suggestedDescriptionPattern(data.description));
       setKind(data.kind);
-      setNote(data.note);
-      setAutomatic(false);
-      setRows(
-        data.allocations.length
-          ? data.allocations.map((a) => ({
-              category_id: a.category_id,
-              amount: decimalMoney(Number(a.amount), data.currency),
-            }))
-          : [
-              {
-                category_id: "uncategorized",
-                amount: decimalMoney(-data.amount, data.currency),
-              },
-            ],
-      );
+      setAutomatic(!data.manual);
+      setRows(categoryRows(data));
     }
   }, [data]);
   if (!data)
@@ -778,34 +786,69 @@ export function TransactionDetailView({
         {loading && <Loading />}
       </>
     );
-  const receiptComplete =
-    Boolean(data.receipts?.length) &&
-    data.receipts!.reduce((sum, receipt) => sum + receipt.linked_amount, 0) >=
-      Math.abs(data.amount) &&
-    data.receipts!.every((receipt) =>
-      ["ready", "matched"].includes(receipt.status),
+  const receiptState = receiptNotRequired
+    ? "exempt"
+    : data.receipt_completeness;
+  const receiptNeedsReview =
+    data.receipt_review_required &&
+    (receiptState === "missing" ||
+      receiptState === "partial" ||
+      receiptState === "invalid");
+  const needsCategory =
+    !data.allocations.length ||
+    data.allocations.some(
+      (a) => a.category_id === "uncategorized" && a.amount !== 0,
     );
+  const purchase = ["expense", "refund"].includes(data.kind);
+  const incomeGroupSize = data.income_review_group_size || 0;
+  const similarSelected = applySimilar && canApplySimilar;
+  const classificationChanged =
+    kind !== data.kind ||
+    automatic === data.manual ||
+    similarSelected ||
+    (!automatic && JSON.stringify(rows) !== JSON.stringify(categoryRows(data)));
+  const noteChanged = note !== data.note;
   const save = async (event: FormEvent) => {
     event.preventDefault();
     setBusy(true);
     setSaveError(null);
     try {
-      const result = await api<{ count: number }>(`transactions/${id}`, {
-        kind,
-        note,
-        automatic,
-        allocations: rows,
-        ...(applySimilar && canApplySimilar
-          ? { similarPattern, similarIncludeManual: includeManual }
-          : {}),
-      });
-      ctx.notify(
-        applySimilar && canApplySimilar
-          ? `${result.count} transactions categorized.`
-          : "Transaction updated.",
-      );
-      ctx.refresh();
+      if (classificationChanged) {
+        const result = await api<{ count: number }>(`transactions/${id}`, {
+          kind,
+          automatic,
+          allocations: automatic ? [] : rows,
+          ...(noteChanged ? { note } : {}),
+          ...(similarSelected
+            ? { similarPattern, similarIncludeManual: includeManual }
+            : {}),
+        });
+        ctx.notify(
+          similarSelected
+            ? `${result.count} transactions categorized.`
+            : "Transaction updated.",
+        );
+      } else if (noteChanged) {
+        await api(`transactions/${id}/note`, { note });
+        ctx.notify("Note saved.");
+      }
+      if (classificationChanged || noteChanged) ctx.refresh();
       if (review) await review.onNext();
+    } catch (e) {
+      setSaveError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  const confirmIncome = async () => {
+    setBusy(true);
+    setSaveError(null);
+    try {
+      await api(`transactions/${id}/confirm-income`, {});
+      ctx.notify("Income confirmed.");
+      ctx.refresh();
+      if (review && !classificationChanged && !noteChanged)
+        await review.onNext();
     } catch (e) {
       setSaveError((e as Error).message);
     } finally {
@@ -927,40 +970,57 @@ export function TransactionDetailView({
               </Badge>
             </div>
           </div>
-          {review && (
+          {review && purchase && (
             <div className="review-checks">
-              <Badge
-                variant={
-                  !data.allocations.length ||
-                  data.allocations.some(
-                    (a) => a.category_id === "uncategorized" && a.amount !== 0,
-                  )
-                    ? "warning"
-                    : "success"
-                }
-              >
-                {!data.allocations.length ||
-                data.allocations.some(
-                  (a) => a.category_id === "uncategorized" && a.amount !== 0,
-                )
-                  ? "Needs category"
-                  : "Category set"}
+              <Badge variant={needsCategory ? "warning" : "success"}>
+                {needsCategory ? "Needs category" : "Category set"}
               </Badge>
-              <Badge
-                variant={
-                  receiptNotRequired || receiptComplete ? "success" : "warning"
-                }
-              >
-                {receiptNotRequired
+              <Badge variant={receiptNeedsReview ? "warning" : "success"}>
+                {receiptState === "exempt"
                   ? "Receipt not required"
-                  : receiptComplete
+                  : receiptState === "complete"
                     ? "Receipt linked"
-                    : data.receipts?.length
-                      ? "Receipt incomplete"
-                      : "Receipt missing"}
+                    : !data.receipt_review_required
+                      ? "Receipt review off"
+                      : receiptState === "invalid"
+                        ? "Receipt needs validation"
+                        : receiptState === "partial"
+                          ? "Receipt partially linked"
+                          : "Receipt missing"}
               </Badge>
             </div>
           )}
+          {data.kind === "income" &&
+            data.status === "BOOK" &&
+            data.source !== "cash" && (
+              <div className="padded-form">
+                <div>
+                  <Badge variant={incomeGroupSize ? "warning" : "success"}>
+                    {incomeGroupSize ? "Unverified income" : "Confirmed income"}
+                  </Badge>
+                </div>
+                {incomeGroupSize > 0 && (
+                  <>
+                    <p className="form-help">
+                      {data.identifiable_income_sender
+                        ? "Confirmation applies to matching booked income from this sender, including future imports."
+                        : "Confirmation applies to this payment."}{" "}
+                      For a transfer or refund, change the payment type below.
+                    </p>
+                    <button
+                      type="button"
+                      className="button secondary"
+                      disabled={busy || review?.advancing}
+                      onClick={confirmIncome}
+                    >
+                      {incomeGroupSize > 1
+                        ? `Confirm income for ${incomeGroupSize} payments`
+                        : "Confirm income"}
+                    </button>
+                  </>
+                )}
+              </div>
+            )}
           <form onSubmit={save} className="padded-form">
             {data.payment_direction_conflict && (
               <div className="notice warning">
@@ -970,11 +1030,21 @@ export function TransactionDetailView({
             )}
             <SectionTitle
               title="Classification"
-              description="Your corrections take priority over automatic categories."
+              description={
+                data.manual
+                  ? "Saved mode · Manual classification"
+                  : "Saved mode · Automatic classification"
+              }
             />
             <label>
               Payment type
-              <select value={kind} onChange={(e) => setKind(e.target.value)}>
+              <select
+                value={kind}
+                onChange={(e) => {
+                  setKind(e.target.value);
+                  setAutomatic(false);
+                }}
+              >
                 <option value="expense" disabled={data.amount > 0}>
                   Expense
                 </option>
@@ -1004,8 +1074,12 @@ export function TransactionDetailView({
                 checked={automatic}
                 onChange={(e) => setAutomatic(e.target.checked)}
               />
-              Use automatic categories and receipt breakdown
+              Use automatic classification
             </label>
+            <p className="form-help">
+              Automatic classification uses payment details, rules and receipts.
+              Editing the type or category makes a manual override.
+            </p>
             {["expense", "refund"].includes(kind) && (
               <>
                 <label className="checkbox">
@@ -1023,7 +1097,7 @@ export function TransactionDetailView({
                 </p>
               </>
             )}
-            {["expense", "refund"].includes(kind) && !automatic && (
+            {["expense", "refund"].includes(kind) && (
               <>
                 <div className="allocation-list">
                   {rows.map((row, i) => (
@@ -1034,15 +1108,16 @@ export function TransactionDetailView({
                         aria-keyshortcuts={i === 0 ? "C" : undefined}
                         aria-label={`Category ${i + 1}`}
                         value={row.category_id}
-                        onChange={(e) =>
+                        onChange={(e) => {
+                          setAutomatic(false);
                           setRows((items) =>
                             items.map((r, n) =>
                               n === i
                                 ? { ...r, category_id: e.target.value }
                                 : r,
                             ),
-                          )
-                        }
+                          );
+                        }}
                       >
                         {ctx.state.categories
                           .filter(
@@ -1058,21 +1133,23 @@ export function TransactionDetailView({
                         aria-label={`Category amount ${i + 1}`}
                         inputMode="decimal"
                         value={row.amount}
-                        onChange={(e) =>
+                        onChange={(e) => {
+                          setAutomatic(false);
                           setRows((items) =>
                             items.map((r, n) =>
                               n === i ? { ...r, amount: e.target.value } : r,
                             ),
-                          )
-                        }
+                          );
+                        }}
                       />
                       <button
                         type="button"
                         className="icon-button"
                         aria-label={`Remove category ${i + 1}`}
-                        onClick={() =>
-                          setRows((items) => items.filter((_, n) => n !== i))
-                        }
+                        onClick={() => {
+                          setAutomatic(false);
+                          setRows((items) => items.filter((_, n) => n !== i));
+                        }}
                       >
                         <X size={16} />
                       </button>
@@ -1083,15 +1160,16 @@ export function TransactionDetailView({
                   <button
                     type="button"
                     className="text-link"
-                    onClick={() =>
+                    onClick={() => {
+                      setAutomatic(false);
                       setRows((items) => [
                         ...items,
                         {
                           category_id: "uncategorized",
                           amount: decimalMoney(0, data.currency),
                         },
-                      ])
-                    }
+                      ]);
+                    }}
                   >
                     <Plus size={15} />
                     Split another category
@@ -1304,7 +1382,7 @@ export function TransactionDetailView({
           )}
           {review &&
           data.receipts?.length &&
-          !receiptComplete &&
+          receiptState !== "complete" &&
           !receiptNotRequired ? (
             <div className="padded-form">
               <button

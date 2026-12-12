@@ -5298,7 +5298,7 @@ KUUPÄEV: 02.10.2026`;
     async () => {
       const { NextRequest } = await import("next/server");
       const { POST } = await import("../src/app/api/mcp/route");
-      const { handleApi } = await import("../src/server/api");
+      const { handleApi, handleMcpApi } = await import("../src/server/api");
       const base = "http://127.0.0.1:4317";
       const previousWriteToken = config.mcpWriteToken;
       config.mcpWriteToken = randomBytes(32).toString("hex");
@@ -5400,6 +5400,383 @@ KUUPÄEV: 02.10.2026`;
           ["categories"],
         );
         assert.equal(transportReply.status, 403);
+        const apiCall = async (path: string) => {
+          const url = new URL(`/api/${path}`, base);
+          const response = await handleMcpApi(
+            new NextRequest(url),
+            url.pathname.slice(5).split("/"),
+            "integration-test",
+          );
+          assert.equal(response.status, 200);
+          return response.json();
+        };
+        const review = async (month: string) =>
+          (
+            await apiCall(
+              `review/transactions?from=${month}-01&to=${month}-31&currency=EUR`,
+            )
+          ).ids;
+        const byReference = async (ref: string) =>
+          (
+            await query(
+              "SELECT id FROM transactions WHERE source_reference=$1",
+              [ref],
+            )
+          )[0].id as string;
+        const receiptFixture = async (
+          key: string,
+          amount: number,
+          status: string,
+        ) =>
+          (
+            await query(
+              `INSERT INTO receipts(file_hash,filename,content_type,storage_path,merchant,total,currency,status)
+             VALUES($1,$1,'text/plain','synthetic','Synthetic receipt',$2,'EUR',$3) RETURNING id`,
+              [key, amount, status],
+            )
+          )[0].id as string;
+
+        await check(
+          "coverage, outstanding filters and Review agree on receipt completeness",
+          async () => {
+            const prefix = "coverage-api-";
+            const names = [
+              "partial",
+              "multiple",
+              "invalid",
+              "exempt",
+              "pending",
+            ];
+            await importBankTransactions(
+              account.id,
+              names.map((name) => ({
+                ...bank(prefix + name, "10.00", `Synthetic coverage ${name}`),
+                booking_date: "2032-01-15",
+                status: name === "pending" ? "PDNG" : "BOOK",
+              })),
+            );
+            const [partial, multiple, invalid, exempt, pending] =
+              await Promise.all(
+                names.map((name) => byReference(prefix + name)),
+              );
+            await query(
+              "UPDATE transactions SET receipt_not_required=true WHERE id=$1",
+              [exempt],
+            );
+            await query(
+              "UPDATE allocations SET category_id='groceries' WHERE transaction_id=ANY($1::uuid[])",
+              [[partial, multiple, invalid, exempt, pending]],
+            );
+            for (const [id, label, amount, status] of [
+              [partial, "partial", 300, "matched"],
+              [multiple, "multiple-first", 300, "matched"],
+              [multiple, "multiple-second", 700, "matched"],
+              [invalid, "invalid-first", 800, "matched"],
+              [invalid, "invalid-second", 200, "review"],
+              [exempt, "exempt", 300, "matched"],
+              [pending, "pending", 300, "matched"],
+            ] as const) {
+              const receipt = await receiptFixture(
+                prefix + label,
+                amount,
+                status,
+              );
+              await query(
+                "INSERT INTO receipt_payments(receipt_id,transaction_id,amount) VALUES($1,$2,$3)",
+                [receipt, id, amount],
+              );
+            }
+            const summary = await successful("get_overview", {
+              month: "2032-01",
+              currency: "EUR",
+            });
+            assert.equal(summary.receipt_required_count, 3);
+            assert.equal(summary.receipt_count, 1);
+            assert.equal(summary.receipt_partial_count, 1);
+            assert.equal(summary.receipt_invalid_count, 1);
+            assert.equal(summary.receipt_excluded_count, 1);
+            assert.equal(summary.receipt_pending_count, 1);
+            for (const [id, state] of [
+              [partial, "partial"],
+              [multiple, "complete"],
+              [invalid, "invalid"],
+              [exempt, "exempt"],
+              [pending, "pending"],
+            ]) {
+              assert.equal(
+                (await successful("get_transaction", { id }))
+                  .receipt_completeness,
+                state,
+              );
+            }
+            const outstanding = () =>
+              apiCall(
+                "transactions?month=2032-01&currency=EUR&receipt=missing",
+              );
+            assert.deepEqual(
+              new Set(
+                (await outstanding()).rows.map((row: { id: string }) => row.id),
+              ),
+              new Set([partial, invalid]),
+            );
+            assert.deepEqual(
+              new Set(await review("2032-01")),
+              new Set([partial, invalid]),
+            );
+            await successful("set_review_settings", {
+              body: { receiptReviewRequired: false },
+            });
+            try {
+              assert.deepEqual(await review("2032-01"), []);
+              assert.equal((await outstanding()).count, 2);
+            } finally {
+              await successful("set_review_settings", {
+                body: { receiptReviewRequired: true },
+              });
+            }
+          },
+        );
+
+        await check(
+          "income review requires confirmation and only groups reliable sender matches",
+          async () => {
+            const reviewCount = async () =>
+              (await apiCall("state")).review.transactions;
+            const baseline = await reviewCount();
+            const [hidden] = await query(
+              "INSERT INTO accounts(identification_hash,name,currency) VALUES('income-review-hidden','Synthetic second account','EUR') RETURNING id",
+            );
+            const [group] = await query(
+              "INSERT INTO merchants(name) VALUES('Synthetic alias group') RETURNING id",
+            );
+            await query(
+              "INSERT INTO merchant_aliases(alias_key,alias,merchant_id) SELECT merchant_key(alias),alias,$1 FROM unnest(ARRAY['Synthetic Sender','Synthetic Sender Alias','Synthetic Namesake']) alias",
+              [group.id],
+            );
+            const senderIban = "EE001234567890123456";
+            const credit = (
+              ref: string,
+              merchant: string,
+              iban?: string,
+              date = "2032-03-15",
+            ) => ({
+              ...bank(`income-review-${ref}`, "80.00", merchant, "EUR", "CRDT"),
+              booking_date: date,
+              ...(iban ? { debtor_account: { iban } } : {}),
+            });
+            const first = credit("first", "Synthetic Sender", senderIban);
+            const second = credit(
+              "second",
+              "Synthetic Sender Alias",
+              senderIban.toLowerCase(),
+              "2032-03-16",
+            );
+            const namesake = credit(
+              "namesake",
+              "Synthetic Namesake",
+              "EE004444444444444444",
+            );
+            const generic = {
+              ...credit("generic", ""),
+              debtor: undefined,
+              creditor: undefined,
+            };
+            await importBankTransactions(account.id, [
+              first,
+              second,
+              namesake,
+              generic,
+              { ...generic, entry_reference: "income-review-generic-peer" },
+            ]);
+            await importBankTransactions(account.id, [first, second]);
+            await importBankTransactions(hidden.id, [
+              credit("hidden", "Synthetic Sender", senderIban),
+            ]);
+            const ids = await Promise.all(
+              [
+                "first",
+                "second",
+                "namesake",
+                "generic",
+                "generic-peer",
+                "hidden",
+              ].map((ref) => byReference(`income-review-${ref}`)),
+            );
+            const [
+              firstId,
+              secondId,
+              namesakeId,
+              genericId,
+              genericPeerId,
+              hiddenId,
+            ] = ids;
+            assert.deepEqual(new Set(await review("2032-03")), new Set(ids));
+            assert.equal(await reviewCount(), baseline + 6);
+            await successful("confirm_income", { id: hiddenId });
+            assert.deepEqual(
+              new Set(await review("2032-03")),
+              new Set([namesakeId, genericId, genericPeerId]),
+            );
+            await query("UPDATE accounts SET ignored=true WHERE id=$1", [
+              hidden.id,
+            ]);
+            assert.deepEqual(
+              new Set(await review("2032-03")),
+              new Set(ids.slice(0, -1)),
+            );
+            assert.equal(await reviewCount(), baseline + 5);
+            await successful("update_transaction", {
+              id: namesakeId,
+              body: { kind: "income" },
+            });
+            assert.ok((await review("2032-03")).includes(namesakeId));
+            assert.equal(
+              (await call("confirm_income", { id: hiddenId })).isError,
+              true,
+            );
+            assert.equal(
+              (await successful("get_transaction", { id: firstId }))
+                .income_review_group_size,
+              2,
+            );
+            await successful("confirm_income", { id: genericId });
+            await successful("confirm_income", { id: firstId });
+            assert.deepEqual(
+              new Set(await review("2032-03")),
+              new Set([namesakeId, genericPeerId]),
+            );
+            assert.equal(await reviewCount(), baseline + 2);
+            await importBankTransactions(account.id, [
+              credit("later", "Synthetic Sender Alias", senderIban),
+            ]);
+            assert.deepEqual(
+              new Set(await review("2032-03")),
+              new Set([namesakeId, genericPeerId]),
+            );
+            await successful("update_transaction", {
+              id: firstId,
+              body: { kind: "transfer" },
+            });
+            assert.deepEqual(
+              new Set(await review("2032-03")),
+              new Set([
+                secondId,
+                namesakeId,
+                genericPeerId,
+                await byReference("income-review-later"),
+              ]),
+            );
+          },
+        );
+
+        await check(
+          "note-only MCP updates preserve automatic provenance and manual splits",
+          async () => {
+            const original = {
+              ...bank(
+                "note-only-auto",
+                "10.00",
+                "Rimi Synthetic note merchant",
+              ),
+              booking_date: "2032-04-15",
+            };
+            await importBankTransactions(account.id, [original]);
+            const id = await byReference("note-only-auto");
+            const before = await successful("get_transaction", { id });
+            assert.ok(Array.isArray(before.allocations));
+            assert.equal(before.allocations[0].category_id, "groceries");
+            assert.equal(before.allocations[0].source, "merchant");
+            await successful("set_transaction_note", {
+              id,
+              body: { note: "Keep on reimport" },
+            });
+            const noted = await successful("get_transaction", { id });
+            assert.equal(noted.kind, before.kind);
+            assert.equal(noted.manual, false);
+            assert.deepEqual(noted.allocations, before.allocations);
+            const { historicalMerchantCategory } =
+              await import("../src/server/merchant-history");
+            assert.equal(
+              await historicalMerchantCategory(
+                {
+                  id: randomUUID(),
+                  merchant: "Rimi Synthetic note merchant",
+                  kind: "expense",
+                  currency: "EUR",
+                },
+                pool,
+              ),
+              undefined,
+            );
+            const receipt = await receiptFixture(
+              "note-only-receipt",
+              1000,
+              "ready",
+            );
+            await query(
+              "INSERT INTO receipt_items(receipt_id,position,description,amount,category_id) VALUES($1,1,'Synthetic item',1000,'groceries')",
+              [receipt],
+            );
+            await successful("link_receipt", {
+              id: receipt,
+              body: { transactionId: id, amount: "10.00" },
+            });
+            await importBankTransactions(account.id, [original]);
+            const linked = await successful("get_transaction", { id });
+            assert.equal(linked.note, "Keep on reimport");
+            assert.equal(linked.manual, false);
+            assert.ok(Array.isArray(linked.allocations));
+            assert.equal(linked.allocations[0].source, "receipt");
+            await successful("update_transaction", {
+              id,
+              body: {
+                kind: "expense",
+                allocations: [
+                  { category_id: "groceries", amount: "6.00" },
+                  { category_id: "household", amount: "4.00" },
+                ],
+              },
+            });
+            const split = await successful("get_transaction", { id });
+            assert.equal(split.note, "Keep on reimport");
+            assert.equal(split.manual, true);
+            await successful("set_transaction_note", {
+              id,
+              body: { note: "" },
+            });
+            await importBankTransactions(account.id, [original]);
+            const manual = await successful("get_transaction", { id });
+            assert.equal(manual.note, "");
+            assert.equal(manual.kind, "expense");
+            assert.equal(manual.manual, true);
+            assert.deepEqual(manual.allocations, split.allocations);
+
+            const pending = {
+              ...original,
+              entry_reference: "note-only-pending",
+              booking_date: "2032-04-20",
+              status: "PDNG",
+            };
+            await importBankTransactions(account.id, [pending]);
+            await successful("set_transaction_note", {
+              id: await byReference("note-only-pending"),
+              body: { note: "Keep on settlement" },
+            });
+            await importBankTransactions(account.id, [
+              {
+                ...pending,
+                entry_reference: "note-only-settled",
+                booking_date: "2032-04-21",
+                status: "BOOK",
+              },
+            ]);
+            const settled = await successful("get_transaction", {
+              id: await byReference("note-only-settled"),
+            });
+            assert.equal(settled.note, "Keep on settlement");
+            assert.equal(settled.manual, false);
+          },
+        );
 
         const period = { month: "2031-02", currency: "JPY" };
         const planning = await successful("get_spending_plan", period);

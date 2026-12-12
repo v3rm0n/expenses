@@ -718,7 +718,11 @@ async function settlePendingPayment(entryId: string, db: DB) {
             ],
           );
         entry.manual = true;
-      }
+      } else if (predecessor.note && !entry.note)
+        await db.query("UPDATE transactions SET note=$2 WHERE id=$1", [
+          entry.id,
+          predecessor.note,
+        ]);
       await db.query("DELETE FROM receipt_payments WHERE transaction_id=$1", [
         predecessor.id,
       ]);
@@ -951,13 +955,12 @@ async function syncAccount(
     // payments it no longer lists have booked under another identity or were
     // released. Retire these before settlement so obsolete copies cannot make
     // a protected pending receipt or manual correction appear ambiguous.
-    // Pending payments with owner input (corrections, receipt choices, receipt
-    // links, or the one-off flag) wait for settlement instead, until they are
-    // older than the retention period.
+    // Pending payments with owner input wait for settlement instead, until
+    // they are older than the retention period.
     const listed = bankSourceKeys(records.filter((raw) => bankStatus(raw)));
     await tx.query(
       `UPDATE transactions t SET status='SUPERSEDED',updated_at=now() WHERE account_id=$1 AND status='PDNG'
-        AND NOT (source_key=ANY($2::text[])) AND NOT manual AND NOT receipt_not_required AND NOT forecast_excluded
+        AND NOT (source_key=ANY($2::text[])) AND NOT manual AND note='' AND NOT receipt_not_required AND NOT forecast_excluded
         AND bank_revision_conflict IS NULL
         AND (booked_at IS NULL OR $3::date IS NULL OR booked_at >= $3::date)
         AND NOT EXISTS(SELECT 1 FROM receipt_payments p WHERE p.transaction_id=t.id)

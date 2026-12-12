@@ -75,7 +75,12 @@ const transactionExportQuery = {
   maximum: moneyInput
     .optional()
     .describe("Maximum absolute amount in major units."),
-  receipt: z.enum(["missing", "not_required", "linked"]).optional(),
+  receipt: z
+    .enum(["missing", "not_required", "linked"])
+    .optional()
+    .describe(
+      "Missing includes booked payments with absent, partial, or invalid required receipts.",
+    ),
   review: z.boolean().optional(),
 };
 
@@ -213,8 +218,19 @@ const operations = [
   write(
     "update_transaction",
     "transactions/:id",
-    "Classify a transaction, split its categories, edit its note, or apply a classification to similar transactions.",
+    "Replace a transaction's classification or category split, or apply a classification to similar transactions. Omit note to preserve it. For a note-only edit use set_transaction_note.",
     apiInputs.transactionUpdate,
+  ),
+  write(
+    "set_transaction_note",
+    "transactions/:id/note",
+    "Save or clear a personal note while preserving the payment type and category allocations.",
+    apiInputs.transactionNote,
+  ),
+  write(
+    "confirm_income",
+    "transactions/:id/confirm-income",
+    "Confirm a booked bank payment as income, including other income payments from the same bank-supplied sender when identifiable.",
   ),
   remove(
     "delete_cash_transaction",

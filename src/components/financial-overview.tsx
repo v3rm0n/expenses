@@ -760,7 +760,10 @@ export function ReceiptCoverage({ context: ctx }: { context: AppContext }) {
   const { data, error } = useData<{
     receipt_required_count: number;
     receipt_count: number;
+    receipt_partial_count: number;
+    receipt_invalid_count: number;
     receipt_excluded_count: number;
+    receipt_pending_count: number;
   }>(
     `overview?month=${ctx.month}&currency=${ctx.currency}`,
     ctx.revision,
@@ -774,16 +777,36 @@ export function ReceiptCoverage({ context: ctx }: { context: AppContext }) {
     <section className="panel receipt-coverage-summary">
       <SectionTitle
         title="Receipt coverage"
-        description={`${monthLabel(ctx.month)} · ${ctx.currency} · ${data.receipt_required_count ? `${data.receipt_count} of ${data.receipt_required_count} required payments linked (${percent}%)` : "No receipts required"}${data.receipt_excluded_count ? ` · ${data.receipt_excluded_count} exempt payments` : ""}`}
+        description={[
+          monthLabel(ctx.month),
+          ctx.currency,
+          data.receipt_required_count
+            ? `${data.receipt_count} of ${data.receipt_required_count} required payments complete (${percent}%)`
+            : "No receipts required",
+          data.receipt_partial_count
+            ? `${data.receipt_partial_count} partial`
+            : "",
+          data.receipt_invalid_count
+            ? `${data.receipt_invalid_count} to validate`
+            : "",
+          data.receipt_excluded_count
+            ? `${data.receipt_excluded_count} exempt`
+            : "",
+          data.receipt_pending_count
+            ? `${data.receipt_pending_count} pending`
+            : "",
+        ]
+          .filter(Boolean)
+          .join(" · ")}
         action={
           <TextLink
             onClick={() =>
               ctx.navigate(
-                `/transactions?month=${ctx.month}&currency=${ctx.currency}&receipt=missing`,
+                `/transactions?month=${ctx.month}&currency=${ctx.currency}&receipt=missing&status=BOOK`,
               )
             }
           >
-            Find missing receipts
+            Find outstanding receipts
           </TextLink>
         }
       />

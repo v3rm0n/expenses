@@ -15,6 +15,12 @@ import { z } from "zod";
 import { monthInTimeZone } from "../lib/dates";
 import { config } from "./config";
 import { setReceiptRequirements } from "./receipt-requirements";
+import { receiptCompletenessSql } from "./receipt-completeness";
+import {
+  confirmIncome,
+  identifiableIncomeSenderSql,
+  incomeReviewGroupSizeSql,
+} from "./income-review";
 import {
   paymentDirectionConflict,
   receiptReviewRequired,
@@ -633,6 +639,34 @@ function dispatchApi(
           ),
       });
     }
+    if (
+      segments[0] === "transactions" &&
+      segments.length === 3 &&
+      method === "POST"
+    ) {
+      if (segments[2] === "note") {
+        const id = uuid(segments[1]);
+        const { note } = apiInputs.transactionNote.parse(await request.json());
+        await transaction(async (db) => {
+          const [entry] = await query(
+            `UPDATE transactions t SET note=$2,updated_at=now()
+             WHERE t.id=$1 AND t.status<>'SUPERSEDED' AND ${transactionVisible} RETURNING t.id`,
+            [id, note],
+            db,
+          );
+          if (!entry) throw new AppError("Transaction not found.", 404);
+          await db.query(
+            "INSERT INTO corrections(entity,entity_id,change) VALUES('transaction',$1,$2)",
+            [id, JSON.stringify({ note })],
+          );
+        });
+        return json({ ok: true });
+      }
+      if (segments[2] === "confirm-income") {
+        await transaction((db) => confirmIncome(uuid(segments[1]), db));
+        return json({ ok: true });
+      }
+    }
     if (segments[0] === "transactions" && segments.length === 2) {
       const id = uuid(segments[1]);
       if (method === "DELETE") {
@@ -673,7 +707,10 @@ function dispatchApi(
       if (method === "GET") {
         const [entry] = await query(
           `SELECT t.*,COALESCE(NULLIF(a.nickname,''),a.name) AS account_name,a.source,
-            ${paymentDirectionConflict} AS payment_direction_conflict
+            ${paymentDirectionConflict} AS payment_direction_conflict,
+             ${receiptCompletenessSql} AS receipt_completeness,
+             ${incomeReviewGroupSizeSql} AS income_review_group_size,
+             ${identifiableIncomeSenderSql} AS identifiable_income_sender
            FROM transactions t JOIN accounts a ON a.id=t.account_id WHERE t.id=$1 AND NOT a.ignored`,
           [id],
         );
@@ -686,7 +723,12 @@ function dispatchApi(
           "SELECT r.id,r.filename,r.merchant,r.total,r.currency,r.status,p.amount AS linked_amount FROM receipts r JOIN receipt_payments p ON p.receipt_id=r.id WHERE p.transaction_id=$1",
           [id],
         );
-        return json({ ...entry, allocations, receipts });
+        return json({
+          ...entry,
+          allocations,
+          receipts,
+          receipt_review_required: await receiptReviewRequired(),
+        });
       }
       if (method === "POST") {
         const input = apiInputs.transactionUpdate.parse(await request.json());
@@ -750,7 +792,7 @@ function dispatchApi(
             );
           }
           await db.query(
-            "UPDATE transactions SET kind=$2,note=$3,manual=$4,forecast_excluded=coalesce($5,forecast_excluded),updated_at=now() WHERE id=$1",
+            "UPDATE transactions SET kind=$2,note=coalesce($3,note),manual=$4,forecast_excluded=coalesce($5,forecast_excluded),updated_at=now() WHERE id=$1",
             [
               id,
               input.kind,
@@ -789,6 +831,11 @@ function dispatchApi(
                 : [];
             await replaceAllocations(id, allocations, expected, db);
           }
+          if (entry.kind === "income")
+            await db.query(
+              "DELETE FROM income_confirmations c USING transactions t WHERE c.transaction_id=t.id AND t.id=$1 AND t.kind<>'income'",
+              [id],
+            );
           await db.query(
             "INSERT INTO corrections(entity,entity_id,change) VALUES('transaction',$1,$2)",
             [id, JSON.stringify(input)],

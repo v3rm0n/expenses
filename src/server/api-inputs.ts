@@ -121,6 +121,7 @@ export const apiInputs = {
       similarPattern: z.string().trim().max(200).optional(),
     })
     .strict(),
+  transactionNote: z.object({ note: z.string().max(2000) }).strict(),
   transactionUpdate: z.object({
     kind: z.enum([
       "expense",
@@ -131,7 +132,7 @@ export const apiInputs = {
       "investment",
       "pension",
     ]),
-    note: z.string().max(2000).default(""),
+    note: z.string().max(2000).optional(),
     automatic: z.boolean().default(false),
     similarPattern: z.string().trim().max(200).optional(),
     similarIncludeManual: z.boolean().default(false),
