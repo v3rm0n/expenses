@@ -82,6 +82,7 @@ jobs:
         if: matrix.suite == 'Accounting and integration tests'
         run: |
           npm run test:accounting
+          npm run test:ledger
           npm run test:integration
 
       - name: Install Chromium and system dependencies
