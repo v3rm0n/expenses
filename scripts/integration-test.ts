@@ -5296,6 +5296,386 @@ KUUPÄEV: 02.10.2026`;
       );
     },
   );
+  await check(
+    "overlapping bank revisions preserve bookings, receipt links, manual splits and journals",
+    async () => {
+      const [wallet] = await query(
+        "INSERT INTO accounts(identification_hash,name,currency) VALUES('revision-fixture','Revision fixture','CHF') RETURNING id",
+      );
+      const booked = {
+        ...bank("overlap-a", "10.00", "Revision shop", "CHF"),
+        booking_date: "2028-08-03",
+      };
+      const hold = {
+        ...booked,
+        status: "HOLD",
+        transaction_amount: { amount: "12.00", currency: "CHF" },
+      };
+      const second = (row: BankTransaction) => ({
+        ...row,
+        entry_reference: "overlap-b",
+      });
+      const third = (row: BankTransaction) => ({
+        ...row,
+        entry_reference: "overlap-c",
+      });
+      const load = async (id: string) => {
+        const [row] = await query(
+          "SELECT * FROM transactions WHERE account_id=$1 AND source_key=$2",
+          [wallet.id, `ref:${id}`],
+        );
+        return row;
+      };
+      await importBankTransactions(wallet.id, [
+        hold,
+        booked,
+        second(booked),
+        second(hold),
+        third(hold),
+      ]);
+      assert.equal((await load("overlap-c")).status, "PDNG");
+      await importBankTransactions(wallet.id, [
+        third(booked),
+        hold,
+        second(hold),
+      ]);
+      for (const id of ["overlap-a", "overlap-b", "overlap-c"]) {
+        const transaction = await load(id);
+        assert.equal(transaction.status, "BOOK");
+        assert.equal(transaction.amount, -1000);
+      }
+
+      // Older versions could leave an audited booking downgraded to pending.
+      await query("UPDATE transactions SET status='PDNG' WHERE id=$1", [
+        (await load("overlap-c")).id,
+      ]);
+      await importBankTransactions(wallet.id, [third(booked)]);
+      assert.equal((await load("overlap-c")).status, "BOOK");
+
+      const entry = await load("overlap-a");
+      const receipts = await query(
+        `INSERT INTO receipts(file_hash,filename,content_type,storage_path,currency,total,status)
+         VALUES('revision-one','revision.txt','text/plain','revision-one','CHF',200,'ready'),
+         ('revision-two','revision.txt','text/plain','revision-two','CHF',300,'ready') RETURNING id`,
+      );
+      await transaction(async (db) => {
+        await linkReceipt(receipts[0].id, entry.id, 200, false, db);
+        await linkReceipt(receipts[1].id, entry.id, 300, false, db);
+        await db.query(
+          "UPDATE transactions SET manual=true,note='Owner split' WHERE id=$1",
+          [entry.id],
+        );
+        await db.query("DELETE FROM allocations WHERE transaction_id=$1", [
+          entry.id,
+        ]);
+        await db.query(
+          "INSERT INTO allocations VALUES($1,'groceries',700,'manual'),($1,'household',300,'manual')",
+          [entry.id],
+        );
+      });
+      const corrected = {
+        ...booked,
+        transaction_amount: { amount: "8.00", currency: "CHF" },
+      };
+      await importBankTransactions(wallet.id, [corrected]);
+      for (const bad of [
+        { ...booked, transaction_amount: { amount: "4.00", currency: "CHF" } },
+        { ...booked, transaction_amount: { amount: "8.00", currency: "USD" } },
+        { ...corrected, credit_debit_indicator: "CRDT" as const },
+      ]) {
+        for (const records of [
+          [bad, booked, hold],
+          [hold, booked, bad],
+        ]) {
+          await importBankTransactions(wallet.id, records);
+          const retained = await load("overlap-a");
+          assert.equal(retained.amount, -800);
+          assert.equal(retained.currency, "CHF");
+          assert.equal(retained.note, "Owner split");
+          assert.ok(retained.bank_revision_conflict);
+        }
+      }
+      await importBankTransactions(wallet.id, [
+        { ...booked, transaction_id: "changed-on-overlap" },
+      ]);
+      assert.equal((await load("overlap-a")).amount, -800);
+      assert.ok((await load("overlap-a")).bank_revision_conflict);
+      const { transactionReviewQueue } =
+        await import("../src/server/transaction-review");
+      const review = await transactionReviewQueue(
+        new URLSearchParams({
+          from: "2028-08-01",
+          to: "2028-08-31",
+          currency: "CHF",
+        }),
+      );
+      assert.ok(review.ids.includes(entry.id));
+      assert.deepEqual(
+        (
+          await query(
+            "SELECT amount FROM receipt_payments WHERE transaction_id=$1 ORDER BY amount",
+            [entry.id],
+          )
+        ).map((row) => row.amount),
+        [200, 300],
+      );
+      assert.deepEqual(
+        (
+          await query(
+            "SELECT amount FROM allocations WHERE transaction_id=$1 ORDER BY category_id",
+            [entry.id],
+          )
+        ).map((row) => row.amount),
+        [560, 240],
+      );
+      const report = await overview("2028-08", "CHF");
+      assert.equal(report.spending, 2800);
+      const journals = await query(
+        `SELECT j.transaction_id, sum(p.amount)::bigint AS balance, sum(p.debit)::bigint AS debits
+         FROM journal_entries j JOIN transactions t ON t.id=j.transaction_id
+         JOIN journal_postings p ON p.entry_id=j.id WHERE t.account_id=$1 GROUP BY j.transaction_id`,
+        [wallet.id],
+      );
+      assert.equal(journals.length, 3);
+      assert.ok(journals.every((row) => row.balance === 0));
+      assert.equal(
+        journals.reduce((sum, row) => sum + row.debits, 0),
+        report.spending,
+      );
+
+      const resolved = {
+        ...corrected,
+        transaction_amount: { amount: "6.00", currency: "CHF" },
+      };
+      await importBankTransactions(wallet.id, [resolved, hold]);
+      assert.equal((await load("overlap-a")).amount, -600);
+      assert.equal((await load("overlap-a")).bank_revision_conflict, null);
+    },
+  );
+  await check(
+    "zero, partial and complete bank renewal disclose wallet coverage and preserve sync history",
+    async () => {
+      const originalFetch = globalThis.fetch;
+      const { financialOverview, saveSpendingPlan } =
+        await import("../src/server/spending-plan");
+      const { emptyPlan } = await import("../src/lib/spending-plan");
+      const [connection] = await query(
+        `INSERT INTO bank_connections(bank_name,country,session_cipher,valid_until,last_sync_at)
+         VALUES('Renewal fixture','DK','old',now()+interval '30 days','2026-03-16') RETURNING id,last_sync_at`,
+      );
+      const wallets = await query(
+        `INSERT INTO accounts(connection_id,identification_hash,provider_uid,name,currency,ignored,last_sync_at)
+         VALUES($1,'renewal-a:DKK','old-a','Wallet A','DKK',false,'2026-03-15'),
+         ($1,'renewal-b:DKK','old-b','Wallet B','DKK',false,'2026-03-15'),
+         ($1,'renewal-c:DKK','old-c','Wallet C','DKK',true,'2026-03-15') RETURNING id,last_sync_at`,
+        [connection.id],
+      );
+      const today = new Intl.DateTimeFormat("sv-SE", {
+        timeZone: config.timeZone,
+      }).format(new Date());
+      const month = today.slice(0, 7);
+      const booked = {
+        balance_type: "CLBD",
+        balance_amount: { amount: "100.00", currency: "DKK" },
+      };
+      const available = {
+        balance_type: "ITAV",
+        balance_amount: { amount: "80.00", currency: "DKK" },
+      };
+      let returned: string[] = [];
+      let balanceMode: "booked" | "available" | "failure" = "booked";
+      const paths: string[] = [];
+      globalThis.fetch = async (input) => {
+        const url = new URL(String(input));
+        assert.equal(url.hostname, "api.enablebanking.com");
+        paths.push(url.pathname);
+        if (url.pathname === "/sessions")
+          return Response.json({
+            session_id: "renewal-fixture-session",
+            accounts: returned.map((wallet) => ({
+              uid: `fresh-${wallet}`,
+              identification_hash: `renewal-${wallet}`,
+              currency: "DKK",
+              name: `Wallet ${wallet.toUpperCase()}`,
+            })),
+          });
+        if (url.pathname.endsWith("/transactions")) {
+          if (!url.pathname.includes("fresh-a"))
+            return Response.json({ transactions: [] });
+          const booking = {
+            ...bank("renewal-booked", "1.00", "Booked shop", "DKK"),
+            booking_date: today,
+          };
+          const duplicateHold = {
+            ...booking,
+            status: "HOLD",
+            transaction_amount: { amount: "2.00", currency: "DKK" },
+          };
+          const secondPage = url.searchParams.has("continuation_key");
+          const holdsFirst = balanceMode === "booked";
+          return secondPage
+            ? Response.json({
+                transactions: [holdsFirst ? booking : duplicateHold],
+              })
+            : Response.json({
+                transactions: [
+                  {
+                    ...bank("renewal-hold", "20.00", "Pending shop", "DKK"),
+                    status: "HOLD",
+                    booking_date: today,
+                  },
+                  holdsFirst ? duplicateHold : booking,
+                ],
+                continuation_key: "overlap-fixture",
+              });
+        }
+        assert.ok(url.pathname.endsWith("/balances"));
+        if (url.pathname.includes("fresh-b"))
+          return Response.json({
+            balances: [
+              {
+                balance_type: "CLBD",
+                balance_amount: { amount: "50.00", currency: "DKK" },
+              },
+            ],
+          });
+        if (balanceMode === "failure")
+          return Response.json({ error: "TEMPORARY" }, { status: 502 });
+        return Response.json({
+          balances:
+            balanceMode === "booked" ? [available, booked] : [available],
+        });
+      };
+      const renew = async (accounts: string[]) => {
+        returned = accounts;
+        const state = randomUUID();
+        await query(
+          `INSERT INTO bank_states(state_hash,session_hash,bank,valid_until,expires_at)
+           VALUES($1,'renewal-owner',$2,now()+interval '30 days',now()+interval '20 minutes')`,
+          [
+            digest(state),
+            JSON.stringify({ name: "Renewal fixture", country: "DK" }),
+          ],
+        );
+        assert.equal(
+          await completeBankAuthorization(
+            state,
+            "fixture-code",
+            "renewal-owner",
+          ),
+          connection.id,
+        );
+      };
+      const connectionState = async () =>
+        (
+          await query(
+            "SELECT last_sync_at,last_error FROM bank_connections WHERE id=$1",
+            [connection.id],
+          )
+        )[0];
+      const accountState = async (id: string) =>
+        (
+          await query(
+            "SELECT provider_uid,last_sync_at,balance_refreshed_at,balance_error FROM accounts WHERE id=$1",
+            [id],
+          )
+        )[0];
+      try {
+        await renew([]);
+        await syncBank(connection.id);
+        assert.match(
+          (await connectionState()).last_error,
+          /No linked accounts/,
+        );
+        assert.deepEqual(
+          (await connectionState()).last_sync_at,
+          connection.last_sync_at,
+        );
+        assert.deepEqual(paths, ["/sessions"]);
+
+        await renew(["a"]);
+        await syncBank(connection.id);
+        assert.match(
+          (await connectionState()).last_error,
+          /1 previously linked wallet is missing/,
+        );
+        assert.deepEqual(
+          (await connectionState()).last_sync_at,
+          connection.last_sync_at,
+        );
+        assert.equal((await accountState(wallets[1].id)).provider_uid, null);
+        assert.deepEqual(
+          (await accountState(wallets[1].id)).last_sync_at,
+          wallets[1].last_sync_at,
+        );
+        const partial = await financialOverview(month, "DKK");
+        assert.equal(partial.bankCash?.inactive, 1);
+        assert.equal(partial.outlook.cashBeforePayday, 8000);
+        const successfulBalance = await accountState(wallets[0].id);
+        assert.ok(successfulBalance.balance_refreshed_at);
+
+        balanceMode = "failure";
+        await query(
+          "DELETE FROM transactions WHERE account_id=$1 AND source_key='ref:renewal-booked'",
+          [wallets[0].id],
+        );
+        await syncBank(connection.id);
+        const failed = await accountState(wallets[0].id);
+        assert.ok(failed.last_sync_at > successfulBalance.last_sync_at);
+        assert.deepEqual(
+          failed.balance_refreshed_at,
+          successfulBalance.balance_refreshed_at,
+        );
+        assert.match(failed.balance_error, /temporarily unavailable/);
+        assert.equal((await overview(month, "DKK")).spending, 100);
+        const missing = await financialOverview(month, "DKK");
+        assert.equal(missing.bankCash?.missing, 1);
+        assert.equal(missing.outlook.cashBeforePayday, null);
+
+        balanceMode = "available";
+        await renew(["a", "b", "c"]);
+        await syncBank(connection.id);
+        assert.equal((await connectionState()).last_error, null);
+        assert.ok(
+          (await connectionState()).last_sync_at > connection.last_sync_at,
+        );
+        assert.ok(
+          (await accountState(wallets[1].id)).last_sync_at >
+            wallets[1].last_sync_at,
+        );
+        assert.ok(paths.every((path) => !path.includes("fresh-c")));
+        const complete = await financialOverview(month, "DKK");
+        assert.equal(complete.bankCash?.available, 1);
+        assert.equal(complete.outlook.cashBeforePayday, 13000);
+        await renew(["a", "c"]);
+        await syncBank(connection.id);
+        const removed = await financialOverview(month, "DKK");
+        assert.equal(removed.bankCash?.inactive, 1);
+        assert.equal(removed.outlook.cashBeforePayday, 8000);
+        await query(
+          "UPDATE bank_connections SET status='disconnected' WHERE id=$1",
+          [connection.id],
+        );
+        const disconnected = await financialOverview(month, "DKK");
+        assert.equal(disconnected.bankCash?.inactive, 2);
+        assert.equal(disconnected.outlook.cashBeforePayday, null);
+        await saveSpendingPlan(
+          month,
+          "DKK",
+          {
+            ...emptyPlan(),
+            cashBalance: 12000,
+          },
+          disconnected.revisions,
+        );
+        const manual = await financialOverview(month, "DKK");
+        assert.equal(manual.cashBalanceSource, "manual");
+        assert.equal(manual.outlook.cashBeforePayday, 10000);
+      } finally {
+        globalThis.fetch = originalFetch;
+      }
+    },
+  );
   console.log(`${checks} integration checks passed in isolated databases.`);
 } finally {
   await (await getQueue()).stop({ graceful: true });

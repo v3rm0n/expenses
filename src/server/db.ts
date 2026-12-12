@@ -146,6 +146,17 @@ export async function migrate() {
         );
       }
       if (
+        !(await db.query("SELECT 1 FROM schema_migrations WHERE version=11"))
+          .rowCount
+      ) {
+        await db.query(
+          await readFile(
+            path.resolve("migrations/011-bank-sync-integrity.sql"),
+            "utf8",
+          ),
+        );
+      }
+      if (
         !(await db.query("SELECT 1 FROM schema_migrations WHERE version=13"))
           .rowCount
       ) {

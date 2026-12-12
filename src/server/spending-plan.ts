@@ -367,7 +367,16 @@ export async function financialOverview(
       [currency, from, to],
     ),
     query<AccountBalanceSnapshot>(
-      "SELECT source,ignored,currency,balance FROM accounts WHERE source='bank' AND NOT ignored",
+      `SELECT a.source,a.ignored,a.currency,a.balance,a.balance_refreshed_at,a.balance_error,
+        a.provider_uid IS NOT NULL AS linked,
+        coalesce(b.status='active' AND b.valid_until>now(),false) AS consent_active,
+        (SELECT coalesce(sum(-t.amount),0)::bigint FROM transactions t
+         WHERE t.account_id=a.id AND t.status='PDNG' AND t.currency=$1 AND t.amount<0
+           AND t.kind NOT IN ('transfer','cash_movement')
+           AND ${pendingTransactionDate} >= $2::date - 30) AS pending_outgoing
+       FROM accounts a LEFT JOIN bank_connections b ON b.id=a.connection_id
+       WHERE a.source='bank' AND NOT a.ignored`,
+      [currency, today, config.timeZone],
     ),
     monthBillMatchTransactions(month, currency, today),
   ]);
@@ -378,10 +387,11 @@ export async function financialOverview(
     oneOffAmount:
       oneOffRows.find((item) => item.category_id === row.id)?.amount ?? 0,
   }));
-  const derivedCash =
+  const bankCash =
     saved.plan.cashBalance === null
-      ? syncedCashBalance(bankAccounts, currency)
+      ? syncedCashBalance(bankAccounts, currency, now.getTime())
       : null;
+  const derivedCash = bankCash?.amount ?? null;
   const billMatches = matchBillsToTransactions(
     saved.plan.bills,
     matchableTransactions,
@@ -426,6 +436,7 @@ export async function financialOverview(
     ...input,
     ...saved,
     billMatches,
+    bankCash,
     cashBalanceSource:
       saved.plan.cashBalance !== null
         ? "manual"
@@ -447,6 +458,10 @@ export async function financialOverview(
       amount: uncategorizedRows[0].amount,
     },
     unallocatedCash: cashRows[0].amount,
-    outlook: spendingOutlook({ ...input, plan: effectivePlan }),
+    outlook: spendingOutlook({
+      ...input,
+      plan: effectivePlan,
+      cashPendingOutgoing: bankCash?.pendingOutgoing,
+    }),
   };
 }

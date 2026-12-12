@@ -1,3 +1,4 @@
+import { config } from "./config";
 import { query, pool, type DB } from "./db";
 import { validDate } from "../lib/money";
 import { AppError } from "./errors";
@@ -23,7 +24,7 @@ export function transactionNeedsReviewSql(requireReceipts = true) {
       OR EXISTS(SELECT 1 FROM receipt_payments p JOIN receipts r ON r.id=p.receipt_id WHERE p.transaction_id=t.id AND r.status NOT IN ('ready','matched'))
     ))`
     : "";
-  return `${transactionVisible} AND t.status='BOOK' AND (
+  return `${transactionVisible} AND (t.bank_revision_conflict IS NOT NULL OR (t.status='BOOK' AND (
   ${paymentDirectionConflict}
   OR (t.kind IN ('expense','refund') AND (
     NOT EXISTS(SELECT 1 FROM allocations a WHERE a.transaction_id=t.id)
@@ -35,7 +36,7 @@ export function transactionNeedsReviewSql(requireReceipts = true) {
     WHERE prior.id<>t.id AND prior.status='BOOK' AND prior.kind='income'
       AND merchant_name(prior.merchant)=merchant_name(t.merchant)
   ))
-)`;
+)))`;
 }
 
 export const transactionNeedsReview = transactionNeedsReviewSql(true);
@@ -81,9 +82,9 @@ export async function transactionReviewQueue(
   // The queue covers the whole period rather than stopping at a table page.
   const rows = await query<{ id: string }>(
     `SELECT t.id FROM transactions t WHERE ${reviewSql}
-    AND t.booked_at >= $1 AND t.booked_at <= $2 ${currency ? "AND t.currency=$3" : ""}
+    AND coalesce(t.booked_at,t.value_at,(t.created_at AT TIME ZONE $3)::date) BETWEEN $1 AND $2 ${currency ? "AND t.currency=$4" : ""}
     ORDER BY t.booked_at,t.created_at,t.id`,
-    [from, to, ...(currency ? [currency] : [])],
+    [from, to, config.timeZone, ...(currency ? [currency] : [])],
     db,
   );
   return { ids: rows.map((row) => row.id) };

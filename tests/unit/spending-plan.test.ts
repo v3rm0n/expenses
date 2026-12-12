@@ -178,71 +178,64 @@ describe("spending outlook", () => {
     expect(result.variableRemaining).toBe(40000);
     expect(result.forecastSpending).toBe(70000);
   });
-  it("derives booked cash balance from synced non-ignored bank accounts by currency", () => {
-    expect(syncedCashBalance([], "EUR")).toBeNull();
-    expect(
-      syncedCashBalance(
-        [
-          {
-            source: "bank",
-            ignored: false,
-            balance: {
-              balances: [
-                {
-                  balance_type: "CLAV",
-                  balance_amount: { amount: "900.00", currency: "EUR" },
-                },
-                {
-                  balance_type: "CLBD",
-                  balance_amount: { amount: "1000.50", currency: "EUR" },
-                },
-              ],
-            },
-          },
-          {
-            source: "bank",
-            ignored: false,
-            balance: {
-              balances: [
-                {
-                  balance_type: "ITBD",
-                  balance_amount: { amount: "250.00", currency: "EUR" },
-                },
-                {
-                  balance_type: "CLBD",
-                  balance_amount: { amount: "500.00", currency: "USD" },
-                },
-              ],
-            },
-          },
-          {
-            source: "bank",
-            ignored: true,
-            balance: {
-              balances: [
-                {
-                  balance_type: "CLBD",
-                  balance_amount: { amount: "9999.00", currency: "EUR" },
-                },
-              ],
-            },
-          },
-          {
-            source: "cash",
-            ignored: false,
-            balance: {
-              balances: [
-                {
-                  balance_type: "CLBD",
-                  balance_amount: { amount: "50.00", currency: "EUR" },
-                },
-              ],
-            },
-          },
-        ],
-        "EUR",
-      ),
-    ).toBe(125050);
+  it("uses fresh, eligible bank balances and reserves pending cash only for booked balances", () => {
+    const now = Date.parse("2026-11-10T12:00:00Z");
+    const wallet = {
+      source: "bank",
+      ignored: false,
+      currency: "EUR",
+      linked: true,
+      consent_active: true,
+      balance_refreshed_at: new Date(now).toISOString(),
+      balance_error: null,
+      pending_outgoing: 2000,
+    };
+    const booked = {
+      balance_type: "CLBD",
+      balance_amount: { amount: "100.00", currency: "EUR" },
+    };
+    const available = {
+      balance_type: "ITAV",
+      balance_amount: { amount: "80.00", currency: "EUR" },
+    };
+    expect(syncedCashBalance([], "EUR", now).amount).toBeNull();
+    const result = syncedCashBalance(
+      [
+        { ...wallet, balance: { balances: [available, booked] } },
+        { ...wallet, balance: { balances: [available] } },
+        { ...wallet, balance: { balances: [booked] }, linked: false },
+        { ...wallet, balance: { balances: [booked] }, consent_active: false },
+        { ...wallet, balance: { balances: [booked] }, ignored: true },
+        { ...wallet, balance: { balances: [booked] }, currency: "USD" },
+        {
+          ...wallet,
+          balance: { balances: [booked] },
+          balance_refreshed_at: "2026-11-07",
+        },
+        {
+          ...wallet,
+          balance: { balances: [booked] },
+          balance_error: "Refresh failed",
+        },
+        {
+          ...wallet,
+          balance: { balances: [booked] },
+          balance_refreshed_at: null,
+        },
+      ],
+      "EUR",
+      now,
+    );
+    expect(result).toEqual({
+      amount: 18000,
+      pendingOutgoing: 2000,
+      included: 2,
+      available: 1,
+      inactive: 2,
+      stale: 1,
+      missing: 2,
+      refreshedAt: wallet.balance_refreshed_at,
+    });
   });
   it("does not let a paid bill without a category cancel everyday spending", () => {
     const rent = {

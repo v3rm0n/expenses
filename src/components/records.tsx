@@ -870,6 +870,16 @@ export function TransactionDetailView({
         </TextLink>
       )}
       <ErrorMessage message={error || saveError} />
+      {data.bank_revision_conflict && (
+        <div className="notice warning">
+          {data.bank_revision_conflict.message} The bank reported{" "}
+          {formatMoney(
+            data.bank_revision_conflict.amount,
+            data.bank_revision_conflict.currency,
+          )}
+          . The previous payment is still in use.
+        </div>
+      )}
       <div className="detail-grid">
         <section className="panel">
           <div className="payment-heading">

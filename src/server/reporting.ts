@@ -552,7 +552,7 @@ export async function applicationState() {
     "SELECT * FROM categories ORDER BY CASE WHEN id='uncategorized' THEN 1 ELSE 0 END,name",
   );
   const accounts = await query(
-    "SELECT a.*,b.bank_name,b.country FROM accounts a LEFT JOIN bank_connections b ON b.id=a.connection_id ORDER BY a.source,a.name,a.currency",
+    "SELECT a.*,a.provider_uid IS NOT NULL AS linked,b.bank_name,b.country,b.status AS connection_status FROM accounts a LEFT JOIN bank_connections b ON b.id=a.connection_id ORDER BY a.source,a.name,a.currency",
   );
   const currencies = await query(
     "SELECT DISTINCT currency FROM (SELECT currency FROM transactions UNION SELECT currency FROM accounts UNION SELECT currency FROM ledger_accounts UNION SELECT currency FROM receipts UNION SELECT 'EUR') x WHERE currency IS NOT NULL ORDER BY currency",

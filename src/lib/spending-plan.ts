@@ -139,6 +139,8 @@ export type PlanningInputs = {
     count: number;
   };
   categories: PlanCategory[];
+  // A derived bank balance covers only the wallets with usable balances.
+  cashPendingOutgoing?: number;
 };
 
 export function spendingOutlook(input: PlanningInputs) {
@@ -261,11 +263,10 @@ export function spendingOutlook(input: PlanningInputs) {
   const billsBeforePayday = unpaidBills.filter(
     (bill) => !payday || bill.date < payday,
   );
-  // The optional cash balance is explicitly a booked balance before pending payments.
   const cashBeforePayday =
     timing.status === "current" && plan.cashBalance !== null
       ? plan.cashBalance -
-        activePending.outgoing -
+        (input.cashPendingOutgoing ?? activePending.outgoing) -
         billsBeforePayday.reduce((sum, bill) => sum + bill.amount, 0) -
         plan.buffer
       : null;
@@ -326,9 +327,14 @@ export function spendingOutlook(input: PlanningInputs) {
 }
 
 export type AccountBalanceSnapshot = {
-  source?: string;
-  ignored?: boolean;
-  currency?: string | null;
+  source: string;
+  ignored: boolean;
+  currency: string | null;
+  linked: boolean;
+  consent_active: boolean;
+  balance_refreshed_at: Date | string | null;
+  balance_error: string | null;
+  pending_outgoing: number;
   balance?: {
     balances?: Array<{
       balance_type?: string;
@@ -337,40 +343,97 @@ export type AccountBalanceSnapshot = {
   } | null;
 };
 
-const BALANCE_PRIORITY = ["CLBD", "ITBD", "CLAV", "ITAV"] as const;
+const BALANCE_PRIORITY = ["ITBD", "CLBD", "ITAV", "CLAV"] as const;
+const BALANCE_MAX_AGE_MS = 48 * 3600000;
 
 export function syncedCashBalance(
   accounts: AccountBalanceSnapshot[],
   currency: string,
-): number | null {
+  now = Date.now(),
+) {
   let total = 0;
-  let found = false;
+  let pendingOutgoing = 0;
+  let included = 0;
+  let available = 0;
+  let inactive = 0;
+  let stale = 0;
+  let missing = 0;
+  let oldestRefresh = now;
   for (const account of accounts) {
     if (account.source !== "bank" || account.ignored) continue;
-    const balances = account.balance?.balances;
-    if (!Array.isArray(balances)) continue;
-    const match = BALANCE_PRIORITY.map((type) =>
-      balances.find(
-        (b) =>
-          b.balance_type === type &&
-          b.balance_amount?.currency?.toUpperCase() === currency &&
-          b.balance_amount?.amount !== undefined,
-      ),
-    ).find(Boolean);
-    if (!match?.balance_amount?.amount) continue;
-    try {
-      total += parseMoney(match.balance_amount.amount, currency);
-      found = true;
-    } catch {
-      /* Skip malformed balance payloads from external bank APIs. */
+    if (
+      account.currency &&
+      ![currency, "XXX"].includes(account.currency.toUpperCase())
+    )
+      continue;
+    if (!account.linked || !account.consent_active) {
+      inactive++;
+      continue;
     }
+    const refreshed = account.balance_refreshed_at
+      ? new Date(account.balance_refreshed_at).getTime()
+      : null;
+    if (refreshed !== null && now - refreshed > BALANCE_MAX_AGE_MS) {
+      stale++;
+      continue;
+    }
+    const balances = account.balance?.balances;
+    if (
+      account.balance_error ||
+      refreshed === null ||
+      !Array.isArray(balances)
+    ) {
+      missing++;
+      continue;
+    }
+    const match = BALANCE_PRIORITY.flatMap((type) =>
+      balances.flatMap((balance) => {
+        if (
+          balance?.balance_type !== type ||
+          typeof balance.balance_amount?.currency !== "string" ||
+          balance.balance_amount.currency.toUpperCase() !== currency ||
+          typeof balance.balance_amount.amount !== "string"
+        )
+          return [];
+        try {
+          return [
+            {
+              type,
+              amount: parseMoney(balance.balance_amount.amount, currency),
+            },
+          ];
+        } catch {
+          return [];
+        }
+      }),
+    )[0];
+    if (!match) {
+      missing++;
+      continue;
+    }
+    total += match.amount;
+    included++;
+    oldestRefresh = Math.min(oldestRefresh, refreshed);
+    if (match.type === "ITBD" || match.type === "CLBD")
+      pendingOutgoing += account.pending_outgoing;
+    else available++;
   }
-  return found ? total : null;
+  return {
+    amount: included ? total : null,
+    pendingOutgoing,
+    included,
+    available,
+    inactive,
+    stale,
+    missing,
+    refreshedAt: included ? new Date(oldestRefresh).toISOString() : null,
+  };
 }
 
 export type FinancialOverview = PlanningInputs &
   SpendingPlanSnapshot & {
     cashBalanceSource?: "manual" | "bank" | null;
+    bankCash?: ReturnType<typeof syncedCashBalance> | null;
     billMatches: BillMatchResult[];
     trend: MonthlyTotals[];
     comparison: { spending: number; months: number } | null;

@@ -257,7 +257,7 @@ export function ConnectionsView({ context: ctx }: { context: AppContext }) {
                   </div>
                   <div className="connection-facts">
                     <div>
-                      <span>Last successful sync</span>
+                      <span>Last complete import</span>
                       <strong>
                         {dateTime(connection.last_sync_at, ctx.state.timeZone)}
                       </strong>
@@ -339,9 +339,49 @@ export function ConnectionsView({ context: ctx }: { context: AppContext }) {
                       : "Linked bank account"}{" "}
                   · {account.currency || "Multiple currencies"}
                 </p>
+                {account.source === "bank" && (
+                  <div className="connection-facts">
+                    <div>
+                      {!account.ignored &&
+                        account.connection_status === "active" &&
+                        !account.linked && (
+                          <Badge variant="warning">Missing from consent</Badge>
+                        )}
+                      {!account.ignored &&
+                        account.connection_status === "disconnected" && (
+                          <Badge variant="warning">Disconnected</Badge>
+                        )}
+                      <span>Last successful import</span>
+                      <strong>
+                        {dateTime(account.last_sync_at, ctx.state.timeZone)}
+                      </strong>
+                    </div>
+                    <div>
+                      <span>Last balance refresh</span>
+                      <strong>
+                        {dateTime(
+                          account.balance_refreshed_at,
+                          ctx.state.timeZone,
+                        )}
+                      </strong>
+                    </div>
+                  </div>
+                )}
+                {!account.ignored &&
+                  account.linked &&
+                  account.connection_status === "active" && (
+                    <ErrorMessage message={account.balance_error ?? null} />
+                  )}
                 {account.balance?.balances
-                  ?.filter((b) =>
-                    ["CLBD", "CLAV", "ITBD", "ITAV"].includes(b.balance_type),
+                  ?.filter(
+                    (b) =>
+                      b?.balance_amount &&
+                      ["CLBD", "CLAV", "ITBD", "ITAV"].includes(
+                        b.balance_type,
+                      ) &&
+                      typeof b.balance_amount.amount === "string" &&
+                      /^[-+]?\d+(?:\.\d+)?$/.test(b.balance_amount.amount) &&
+                      /^[A-Z]{3}$/.test(b.balance_amount.currency),
                   )
                   .slice(0, 2)
                   .map((balance, i) => (

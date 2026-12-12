@@ -155,6 +155,18 @@ export function FinancialOverviewView({
         ? "monthly spending limit"
         : "monthly net spending";
   const current = outlook.status === "current";
+  const bankCash = data.bankCash;
+  const excludedWallets = bankCash
+    ? bankCash.inactive + bankCash.stale + bankCash.missing
+    : 0;
+  const balanceIssues = [
+    bankCash?.missing ? `${bankCash.missing} missing or failed` : null,
+    bankCash?.stale ? `${bankCash.stale} stale` : null,
+    bankCash?.inactive ? `${bankCash.inactive} unlinked or inactive` : null,
+  ]
+    .filter(Boolean)
+    .join(", ");
+
   const past = outlook.status === "past";
   const allowance = outlook.allowance;
   const overrun = outlook.forecastOverrun ?? 0;
@@ -572,11 +584,14 @@ export function FinancialOverviewView({
                     : `${fmt(outlook.cashBeforePayday)} left after recorded bills, pending payments, and buffer.`}
               </p>
               <small>
-                {data.cashBalanceSource === "bank"
-                  ? "Using synced bank balances. "
-                  : data.cashUpdatedAt
+                {bankCash?.included
+                  ? `Using ${excludedWallets ? "partial bank balances" : "bank balances"} refreshed since ${dateTime(bankCash.refreshedAt, ctx.state.timeZone)}. `
+                  : data.cashBalanceSource === "manual" && data.cashUpdatedAt
                     ? `Cash balance entered ${dateTime(data.cashUpdatedAt, ctx.state.timeZone)}. `
                     : ""}
+                {excludedWallets > 0 && `Wallets excluded: ${balanceIssues}. `}
+                {!!bankCash?.available &&
+                  "For wallets that only report an available balance, the check assumes the bank already deducted their holds. Coverage may differ if the bank handles holds another way. "}
                 This check excludes income not yet received and contributions
                 without a due date.
                 {data.plan.nextPayday &&

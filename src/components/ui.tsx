@@ -207,6 +207,10 @@ export type Account = {
   ignored: boolean;
   source: string;
   bank_name?: string;
+  linked?: boolean;
+  connection_status?: string | null;
+  balance_refreshed_at?: string | null;
+  balance_error?: string | null;
   currency: string | null;
   iban: string | null;
   history_from: string | null;
@@ -236,6 +240,11 @@ export type Entry = {
   note: string;
   receipt_count?: number;
   payment_direction_conflict?: boolean;
+  bank_revision_conflict?: {
+    message: string;
+    amount: number;
+    currency: string;
+  } | null;
   receipt_not_required: boolean;
   forecast_excluded: boolean;
   allocations: Array<{
