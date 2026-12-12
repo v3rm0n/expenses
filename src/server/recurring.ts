@@ -151,76 +151,47 @@ export async function monthBillMatchTransactions(
   today: string,
 ): Promise<MatchableTransaction[]> {
   const { from, to } = dateWindow(month);
-  const isCurrentMonth = month === today.slice(0, 7);
+  const rows = await query<{
+    id: string;
+    merchant: string;
+    merchant_group: string | null;
+    description: string;
+    amount: number;
+    currency: string;
+    kind: string;
+    status: MatchableTransaction["status"];
+    date: string | null;
+    settled_from_ids: string[];
+  }>(
+    `WITH booked AS (
+        SELECT t.id,t.merchant,merchant_name(t.merchant) AS merchant_group,
+          t.description,t.amount::bigint AS amount,t.currency,t.kind,t.status,
+          t.booked_at::text AS date
+        FROM ledger_transactions t
+        WHERE t.status='BOOK' AND t.kind='expense' AND t.amount<0 AND t.currency=$1
+          AND t.booked_at >= $2 AND t.booked_at < $6
+      ), settled AS (
+        SELECT t.settled_by,array_agg(t.id) AS predecessors
+        FROM transactions t JOIN booked b ON b.id=t.settled_by
+        WHERE t.status='SUPERSEDED'
+        GROUP BY t.settled_by
+      )
+      SELECT b.*,coalesce(s.predecessors,'{}'::uuid[]) AS settled_from_ids
+      FROM booked b LEFT JOIN settled s ON s.settled_by=b.id
+      UNION ALL
+      SELECT t.id,t.merchant,merchant_name(t.merchant),
+        t.description,t.amount::bigint,t.currency,t.kind,t.status,
+        ${pendingTransactionDate}::text,'{}'::uuid[]
+      FROM transactions t
+      WHERE $4::boolean AND t.status='PDNG' AND t.kind='expense' AND t.amount<0 AND t.currency=$1
+        AND ${transactionVisible}
+        AND ${pendingTransactionDate} >= greatest($2::date, $5::date - 30)
+        AND ${pendingTransactionDate} < $6::date
+      ORDER BY date DESC,id`,
+    [currency, from, config.timeZone, month === today.slice(0, 7), today, to],
+  );
 
-  const [bookedRows, pendingRows] = await Promise.all([
-    query<{
-      id: string;
-      merchant: string;
-      merchant_group: string | null;
-      description: string;
-      amount: number;
-      currency: string;
-      kind: string;
-      status: "BOOK";
-      date: string | null;
-    }>(
-      `SELECT
-        t.id,
-        t.merchant,
-        merchant_name(t.merchant) AS merchant_group,
-        t.description,
-        t.amount::bigint AS amount,
-        t.currency,
-        t.kind,
-        t.status,
-        t.booked_at::text AS date
-       FROM ledger_transactions t
-       WHERE t.status = 'BOOK'
-         AND t.kind = 'expense'
-         AND t.amount < 0
-         AND t.currency = $1
-         AND t.booked_at >= $2
-         AND t.booked_at < $3
-       ORDER BY t.booked_at ASC, t.id ASC`,
-      [currency, from, to],
-    ),
-    isCurrentMonth
-      ? query<{
-          id: string;
-          merchant: string;
-          merchant_group: string | null;
-          description: string;
-          amount: number;
-          currency: string;
-          kind: string;
-          status: "PDNG";
-          date: string | null;
-        }>(
-          `SELECT
-            t.id,
-            t.merchant,
-            merchant_name(t.merchant) AS merchant_group,
-            t.description,
-            t.amount::bigint AS amount,
-            t.currency,
-            t.kind,
-            t.status,
-            ${pendingTransactionDate}::text AS date
-           FROM transactions t
-           WHERE t.status = 'PDNG'
-             AND t.kind = 'expense'
-             AND t.amount < 0
-             AND t.currency = $1
-             AND ${transactionVisible}
-             AND ${pendingTransactionDate} >= $2::date - 30
-           ORDER BY ${pendingTransactionDate} ASC, t.id ASC`,
-          [currency, today, config.timeZone],
-        )
-      : Promise.resolve([]),
-  ]);
-
-  return [...bookedRows, ...pendingRows].map((row) => ({
+  return rows.map((row) => ({
     id: row.id,
     merchant: row.merchant,
     merchantGroup: row.merchant_group,
@@ -230,5 +201,6 @@ export async function monthBillMatchTransactions(
     kind: row.kind,
     status: row.status,
     date: row.date,
+    settledFromIds: row.settled_from_ids,
   }));
 }

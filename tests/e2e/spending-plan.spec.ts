@@ -480,3 +480,220 @@ test("one-off purchases stay in actual spending and stop contributing to daily p
     .poll(async () => (await overview()).outlook.variableSpent)
     .toBe(20000);
 });
+
+test("Goals keeps detected bill cadence and due months when copying forward", async ({
+  page,
+  baseURL,
+}) => {
+  const writeHeaders = { Origin: new URL(baseURL!).origin };
+  const status = await (await page.request.get("/api/auth/status")).json();
+  const auth = await page.request.post(
+    status.needsSetup ? "/api/auth/setup" : "/api/auth/login",
+    {
+      headers: writeHeaders,
+      data: status.needsSetup
+        ? {
+            name: "Test owner",
+            password,
+            token: "expenses-test-setup-token-only",
+          }
+        : { password },
+    },
+  );
+  expect(auth.ok()).toBe(true);
+  for (const [merchant, amount, dates] of [
+    ["Synthetic quarterly service", "90", ["2031-07-31", "2031-10-31"]],
+    ["Synthetic annual service", "120", ["2030-02-28", "2031-02-28"]],
+  ] as const) {
+    for (const date of dates) {
+      const response = await page.request.post("/api/transactions", {
+        headers: writeHeaders,
+        data: {
+          merchant,
+          amount,
+          kind: "expense",
+          date,
+          currency: "CAD",
+          category: "subscriptions",
+          idempotencyKey: randomUUID(),
+        },
+      });
+      expect(response.status()).toBe(201);
+    }
+  }
+  await page.goto("/goals?month=2032-01&currency=CAD");
+  const addRecurring = (name: string) =>
+    page
+      .locator(".recurring-row")
+      .filter({ hasText: name })
+      .getByRole("button", { name: "Add to bills" })
+      .click();
+  await addRecurring("Synthetic quarterly service");
+  await expect(page.getByLabel("Bill cadence 1")).toHaveValue("quarterly");
+  await expect(page.getByLabel("Bill first due month 1")).toHaveValue(
+    "2032-01",
+  );
+  await addRecurring("Synthetic annual service");
+  await expect(page.getByLabel("Bill cadence 2")).toHaveValue("yearly");
+  await expect(page.getByLabel("Bill first due month 2")).toHaveValue(
+    "2032-02",
+  );
+  await page.getByLabel("Bill due day 2").fill("31");
+  await expect(
+    page.getByText(/Next due 2032-02-29 · Monthly equivalent/),
+  ).toBeVisible();
+
+  const save = async () => {
+    await page.getByRole("button", { name: "Save spending plan" }).click();
+    await expect(
+      page.getByText(
+        "Plan saved. Overview estimates and goal progress are updated.",
+      ),
+    ).toBeVisible();
+  };
+  const overview = async (month: string) => {
+    const response = await page.request.get(
+      `/api/financial-overview?month=${month}&currency=CAD`,
+    );
+    expect(response.ok()).toBe(true);
+    return response.json();
+  };
+  await save();
+  expect((await overview("2032-01")).outlook.unpaidTotal).toBe(9000);
+  await page.goto("/goals?month=2032-02&currency=CAD");
+  await page.getByRole("button", { name: "Copy previous month" }).click();
+  await expect(page.getByText(/Previous month copied/)).toBeVisible();
+  await expect(page.getByLabel("Bill first due month 1")).toHaveValue(
+    "2032-01",
+  );
+  await expect(page.getByLabel("Bill first due month 2")).toHaveValue(
+    "2032-02",
+  );
+  await save();
+  await page.reload();
+  await expect(
+    page.getByText(/Due this month 2032-02-29 · Monthly equivalent/),
+  ).toBeVisible();
+  expect((await overview("2032-02")).outlook.unpaidTotal).toBe(12000);
+  expect((await overview("2032-03")).outlook.unpaidTotal).toBe(0);
+  expect((await overview("2032-04")).outlook.unpaidTotal).toBe(9000);
+});
+
+test("Goals confirms a manual payment and can reject a different automatic match", async ({
+  page,
+  baseURL,
+}) => {
+  const writeHeaders = { Origin: new URL(baseURL!).origin };
+  const status = await (await page.request.get("/api/auth/status")).json();
+  const auth = await page.request.post(
+    status.needsSetup ? "/api/auth/setup" : "/api/auth/login",
+    {
+      headers: writeHeaders,
+      data: status.needsSetup
+        ? {
+            name: "Test owner",
+            password,
+            token: "expenses-test-setup-token-only",
+          }
+        : { password },
+    },
+  );
+  expect(auth.ok()).toBe(true);
+  const today = new Intl.DateTimeFormat("sv-SE", {
+    timeZone: "Europe/Tallinn",
+  }).format(new Date());
+  const month = today.slice(0, 7);
+  const currency = "DKK";
+  const merchant = "Synthetic bill provider";
+  async function payment() {
+    const response = await page.request.post("/api/transactions", {
+      headers: writeHeaders,
+      data: {
+        merchant,
+        amount: "40",
+        kind: "expense",
+        date: today,
+        currency,
+        category: "transport",
+        idempotencyKey: randomUUID(),
+      },
+    });
+    expect(response.status()).toBe(201);
+    return (await response.json()).id as string;
+  }
+  const first = await payment();
+  const bill = {
+    id: randomUUID(),
+    name: merchant,
+    amount: 4000,
+    status: "paid",
+    dueDay: Number(today.slice(8, 10)),
+    categoryId: "utilities",
+    matchMerchant: merchant,
+  };
+  const response = await page.request.post("/api/spending-plan", {
+    headers: writeHeaders,
+    data: {
+      month,
+      currency,
+      revisions: (
+        await (
+          await page.request.get(
+            `/api/spending-plan?month=${month}&currency=${currency}`,
+          )
+        ).json()
+      ).revisions,
+      plan: {
+        ...emptyPlan(),
+        bills: [bill, { ...bill, id: randomUUID(), status: "unpaid" }],
+      },
+    },
+  });
+  expect(response.ok()).toBe(true);
+  const save = async () => {
+    await page.getByRole("button", { name: "Save spending plan" }).click();
+    await expect(
+      page.getByText(
+        "Plan saved. Overview estimates and goal progress are updated.",
+      ),
+    ).toBeVisible();
+  };
+  await page.goto(`/goals?month=${month}&currency=${currency}`);
+  const secondBill = page.locator(".bill-edit-card").nth(1);
+  await expect(secondBill.getByText(/Possible payment conflict/)).toBeVisible();
+  await expect(
+    secondBill
+      .getByText(today, { exact: false })
+      .filter({ hasText: merchant })
+      .last(),
+  ).toBeVisible();
+  await page.getByLabel("Linked payment for bill 1").selectOption(first);
+  await save();
+  const second = await payment();
+  await page.reload();
+  await expect(
+    secondBill.getByText("Auto-paid", { exact: true }),
+  ).toBeVisible();
+  await secondBill.getByRole("button", { name: "Reject match" }).click();
+  await save();
+  await page.reload();
+  await expect(
+    secondBill.getByRole("button", { name: "Restore rejected matches" }),
+  ).toBeVisible();
+  await expect(secondBill.getByText("Auto-paid", { exact: true })).toHaveCount(
+    0,
+  );
+  const report = await (
+    await page.request.get(
+      `/api/financial-overview?month=${month}&currency=${currency}`,
+    )
+  ).json();
+  expect(
+    report.billMatches.map(
+      (match: { transactionId: string | null }) => match.transactionId,
+    ),
+  ).toEqual([first, null]);
+  expect(report.plan.bills[1].rejectedPaymentIds).toEqual([second]);
+  expect(report.outlook.unpaidTotal).toBe(4000);
+  expect(report.outlook.variableSpent).toBe(4000);
+});

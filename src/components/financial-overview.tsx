@@ -204,10 +204,10 @@ export function FinancialOverviewView({
   const billMatchById = new Map(
     (data.billMatches ?? []).map((item) => [item.billId, item]),
   );
-  const autoMatchedPendingBills = !past
+  const matchedPendingBills = !past
     ? data.plan.bills.flatMap((bill) => {
         const match = billMatchById.get(bill.id);
-        return match?.autoMatched && match.effectiveStatus === "pending"
+        return match?.transactionId && match.effectiveStatus === "pending"
           ? [{ bill, match }]
           : [];
       })
@@ -472,7 +472,7 @@ export function FinancialOverviewView({
         <section className="panel">
           <SectionTitle
             title={past ? "Recorded commitments" : "Upcoming commitments"}
-            description="Bills with a match rule update automatically from booked or pending payments so they are counted once."
+            description="Bills are reserved in their due month. Review uncertain payment matches in Goals."
             action={
               <TextLink onClick={() => ctx.navigate("/goals")}>
                 Manage bills
@@ -486,20 +486,26 @@ export function FinancialOverviewView({
                   <strong>{bill.name}</strong>
                   <small>
                     {shortDate(bill.date)}
-                    {current && bill.date < data.today
-                      ? " · overdue or not marked paid"
-                      : ""}
+                    {billMatchById.get(bill.id)?.review
+                      ? " · review payment in Goals"
+                      : current && bill.date < data.today
+                        ? " · overdue or not marked paid"
+                        : ""}
                   </small>
                 </div>
                 <strong>{fmt(bill.amount)}</strong>
               </div>
             ))}
-            {autoMatchedPendingBills.map(({ bill, match }) => (
+            {matchedPendingBills.map(({ bill, match }) => (
               <div key={bill.id} className="commitment-auto-pending">
                 <div>
                   <span className="commitment-title">
                     <strong>{bill.name}</strong>
-                    <Badge variant="warning">Pending · auto-matched</Badge>
+                    <Badge variant="warning">
+                      {match.autoMatched
+                        ? "Pending · auto-matched"
+                        : "Pending · linked"}
+                    </Badge>
                   </span>
                   <small>
                     {match.matchedDate
@@ -546,7 +552,7 @@ export function FinancialOverviewView({
               </div>
             )}
             {!outlook.unpaidBills.length &&
-              !autoMatchedPendingBills.length &&
+              !matchedPendingBills.length &&
               (past ||
                 outlook.investment.remaining + outlook.pension.remaining ===
                   0) && (

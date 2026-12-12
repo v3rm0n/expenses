@@ -1,6 +1,16 @@
 import type { Contributions, MonthlyTotals } from "./spending-analysis";
 import { parseMoney, prorate } from "./money";
-import type { BillMatchResult } from "./recurring";
+import type {
+  BillMatchResult,
+  BillPayment,
+  RecurringCadence,
+} from "./recurring";
+
+export const billCadenceMonths: Record<RecurringCadence, number> = {
+  monthly: 1,
+  quarterly: 3,
+  yearly: 12,
+};
 
 export type SpendingPlanBill = {
   id: string;
@@ -9,6 +19,10 @@ export type SpendingPlanBill = {
   dueDay: number;
   status: "unpaid" | "pending" | "paid";
   categoryId: string | null;
+  cadence?: RecurringCadence;
+  dueMonth?: string | null;
+  paymentId?: string | null;
+  rejectedPaymentIds?: string[];
   matchMerchant?: string | null;
   matchPattern?: string | null;
 };
@@ -49,6 +63,45 @@ export const emptyPlan = (): SpendingPlan => ({
   budgets: [],
   bills: [],
 });
+
+export function copyBillToAnotherMonth(
+  bill: SpendingPlanBill,
+): SpendingPlanBill {
+  return { ...bill, status: "unpaid", paymentId: null, rejectedPaymentIds: [] };
+}
+
+function monthIndex(month: string) {
+  const [year, number] = month.split("-").map(Number);
+  return year * 12 + number - 1;
+}
+
+type BillSchedule = Pick<SpendingPlanBill, "cadence" | "dueMonth" | "dueDay">;
+
+export function billDueDate(bill: BillSchedule, month: string) {
+  const interval = billCadenceMonths[bill.cadence ?? "monthly"];
+  if (interval > 1) {
+    if (!bill.dueMonth) return null;
+    const elapsed = monthIndex(month) - monthIndex(bill.dueMonth);
+    if (elapsed < 0 || elapsed % interval !== 0) return null;
+  }
+  const day = Math.min(bill.dueDay, monthTiming(month, `${month}-01`).days);
+  return `${month}-${String(day).padStart(2, "0")}`;
+}
+
+export function nextBillDueDate(
+  bill: BillSchedule,
+  month: string,
+  skipMonth = false,
+) {
+  const interval = billCadenceMonths[bill.cadence ?? "monthly"];
+  const from = monthIndex(month) + Number(skipMonth);
+  const anchor = interval === 1 ? from : monthIndex(bill.dueMonth || month);
+  const next =
+    anchor + Math.max(0, Math.ceil((from - anchor) / interval)) * interval;
+  const year = String(Math.floor(next / 12)).padStart(4, "0");
+  const number = String((next % 12) + 1).padStart(2, "0");
+  return billDueDate(bill, `${year}-${number}`);
+}
 
 export function monthTiming(month: string, today: string) {
   const [year, number] = month.split("-").map(Number);
@@ -120,6 +173,7 @@ export type PlanCategory = {
   color: string;
   amount: number;
   oneOffAmount?: number;
+  excludedPaceAmount?: number;
 };
 export type PlanningInputs = {
   month: string;
@@ -170,25 +224,16 @@ export function spendingOutlook(input: PlanningInputs) {
     timing.status === "past"
       ? []
       : plan.bills
-          .filter((bill) => bill.status === "unpaid")
-          .map((bill) => ({
-            ...bill,
-            date: `${input.month}-${String(Math.min(bill.dueDay, timing.days)).padStart(2, "0")}`,
-          }))
+          .flatMap((bill) => {
+            const date = billDueDate(bill, input.month);
+            return bill.status === "unpaid" && date ? [{ ...bill, date }] : [];
+          })
           .sort((a, b) => a.date.localeCompare(b.date));
   const unpaidTotal = unpaidBills.reduce((sum, bill) => sum + bill.amount, 0);
   const paceCategories = input.categories.map((category) => {
     const budget = plan.budgets.find((row) => row.categoryId === category.id);
     const flexible = budget?.flexible ?? projectsDailyPace(category.id);
-    const paid = plan.bills
-      .filter(
-        (bill) => bill.status === "paid" && bill.categoryId === category.id,
-      )
-      .reduce((sum, bill) => sum + bill.amount, 0);
-    // Both are exclusions from repetition, not deductions from actual spending.
-    // Use the larger exclusion where a one-off payment is also a paid bill.
-    const oneOff = category.oneOffAmount ?? 0;
-    const excluded = oneOff + Math.max(0, paid - Math.max(0, oneOff));
+    const excluded = category.excludedPaceAmount ?? category.oneOffAmount ?? 0;
     return {
       ...category,
       flexible,
@@ -196,17 +241,11 @@ export function spendingOutlook(input: PlanningInputs) {
       pace: flexible ? Math.max(0, category.amount - excluded) : 0,
     };
   });
-  const unassignedPaid = plan.bills
-    .filter((bill) => bill.status === "paid" && !bill.categoryId)
-    .reduce((sum, bill) => sum + bill.amount, 0);
-  // A paid bill without a category is already in booked spending, but its
-  // category is unknown. Remove it from total spending rather than from the
-  // daily-pace categories, so rent booked in Housing cannot cancel groceries.
   const variableSpent = Math.max(
     0,
     Math.min(
       paceCategories.reduce((sum, row) => sum + row.pace, 0),
-      input.spending - unassignedPaid,
+      input.spending,
     ),
   );
   const variableRemaining =
@@ -435,6 +474,7 @@ export type FinancialOverview = PlanningInputs &
     cashBalanceSource?: "manual" | "bank" | null;
     bankCash?: ReturnType<typeof syncedCashBalance> | null;
     billMatches: BillMatchResult[];
+    billPayments: BillPayment[];
     trend: MonthlyTotals[];
     comparison: { spending: number; months: number } | null;
     uncategorized: { count: number; amount: number };

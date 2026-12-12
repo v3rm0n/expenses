@@ -6,6 +6,10 @@ import { monthLabel } from "../lib/dates";
 import { normalize } from "../lib/classification";
 import {
   emptyPlan,
+  billCadenceMonths,
+  billDueDate,
+  copyBillToAnotherMonth,
+  nextBillDueDate,
   projectsDailyPace,
   type SpendingPlan,
   type SpendingPlanSnapshot,
@@ -13,6 +17,7 @@ import {
 } from "../lib/spending-plan";
 import type {
   BillMatchResult,
+  BillPayment,
   RecurringCadence,
   RecurringCharge,
   RecurringOverview,
@@ -44,6 +49,7 @@ export function GoalsView({ context: ctx }: { context: AppContext }) {
   } | null>(null);
   const [draftMatchKeys, setDraftMatchKeys] = useState<string[] | null>(null);
   const billsSectionRef = useRef<HTMLFieldSetElement | null>(null);
+  const billSequence = useRef(0);
 
   const existingMatchKeys = useMemo(() => {
     if (draftMatchKeys !== null) return new Set(draftMatchKeys);
@@ -82,7 +88,9 @@ export function GoalsView({ context: ctx }: { context: AppContext }) {
         context={ctx}
         initial={data}
         billMatches={data.billMatches}
+        billPayments={data.billPayments}
         queuedBill={queuedBill}
+        onBillAdded={setQueuedBill}
         billsSectionRef={billsSectionRef}
         onDraftMatchKeysChange={setDraftMatchKeys}
       />
@@ -90,10 +98,7 @@ export function GoalsView({ context: ctx }: { context: AppContext }) {
         context={ctx}
         existingMatchKeys={existingMatchKeys}
         onAddBill={(charge) => {
-          setQueuedBill((previous) => ({
-            seq: (previous?.seq ?? 0) + 1,
-            charge,
-          }));
+          setQueuedBill({ seq: ++billSequence.current, charge });
           billsSectionRef.current?.scrollIntoView({
             behavior: "smooth",
             block: "start",
@@ -161,14 +166,18 @@ function PlanForm({
   context: ctx,
   initial,
   billMatches,
+  billPayments,
   queuedBill,
+  onBillAdded,
   billsSectionRef,
   onDraftMatchKeysChange,
 }: {
   context: AppContext;
   initial: SpendingPlanSnapshot;
   billMatches: BillMatchResult[];
+  billPayments: BillPayment[];
   queuedBill: { seq: number; charge: RecurringCharge } | null;
+  onBillAdded: (value: null) => void;
   billsSectionRef: React.RefObject<HTMLFieldSetElement | null>;
   onDraftMatchKeysChange: (keys: string[]) => void;
 }) {
@@ -188,6 +197,16 @@ function PlanForm({
     () => new Map(billMatches.map((item) => [item.billId, item])),
     [billMatches],
   );
+
+  const claimedPayments = new Map<string, string>();
+  for (const bill of draft.bills) {
+    if (!bill.paymentId || !billDueDate(bill, ctx.month)) continue;
+    const saved = initial.plan.bills.find((row) => row.id === bill.id);
+    const match = matchByBillId.get(bill.id);
+    claimedPayments.set(bill.paymentId, bill.id);
+    if (saved?.paymentId === bill.paymentId && match?.transactionId)
+      claimedPayments.set(match.transactionId, bill.id);
+  }
 
   useEffect(() => {
     onDraftMatchKeysChange(
@@ -215,6 +234,11 @@ function PlanForm({
           name: charge.merchant.slice(0, 100),
           amount: decimalMoney(charge.latestAmount, ctx.currency),
           dueDay: charge.expectedDueDay,
+          cadence: charge.cadence,
+          dueMonth:
+            charge.cadence === "monthly"
+              ? null
+              : charge.nextExpectedDate.slice(0, 7),
           status: "unpaid" as const,
           categoryId: validCategory,
           matchMerchant: charge.merchant,
@@ -225,7 +249,8 @@ function PlanForm({
     setMessage(
       `Added ${charge.merchant} to bills. Review details and save your spending plan.`,
     );
-  }, [queuedBill, ctx.currency, spendingCategories]);
+    onBillAdded(null);
+  }, [queuedBill, ctx.currency, spendingCategories, onBillAdded]);
   const update = (field: MoneyField | "nextPayday", value: string) => {
     setDraft((previous) => ({ ...previous, [field]: value }));
     setMessage("");
@@ -254,12 +279,8 @@ function PlanForm({
           amount: money(row.amount),
         })),
         bills: draft.bills.map((row) => ({
-          id: row.id,
-          name: row.name,
+          ...row,
           amount: money(row.amount),
-          dueDay: row.dueDay,
-          status: row.status,
-          categoryId: row.categoryId,
           matchMerchant: row.matchMerchant.trim() || null,
           matchPattern: row.matchPattern.trim() || null,
         })),
@@ -319,10 +340,7 @@ function PlanForm({
         ...result.plan,
         cashBalance: null,
         nextPayday: null,
-        bills: result.plan.bills.map((bill) => ({
-          ...bill,
-          status: "unpaid" as const,
-        })),
+        bills: result.plan.bills.map(copyBillToAnotherMonth),
       };
       setDraft((previous) => ({
         ...draftFrom(plan, ctx.currency),
@@ -552,10 +570,9 @@ function PlanForm({
         <fieldset disabled={busy} ref={billsSectionRef}>
           <legend>Bills and recurring commitments</legend>
           <p className="form-help">
-            Add bills you expect this month. Optionally set a merchant name (and
-            description pattern) to auto-match booked or pending payments so
-            they are not reserved twice. Manual Booked or Pending status is
-            always respected.
+            Bills reserve their full payment in months when they are due. Set a
+            merchant or description rule to suggest payments, or link a payment
+            directly.
           </p>
           <div className="plan-rows">
             {draft.bills.map((bill, index) => {
@@ -567,6 +584,46 @@ function PlanForm({
                   ),
                 }));
               const match = matchByBillId.get(bill.id);
+              const due = billDueDate(bill, ctx.month);
+              const cadence = bill.cadence ?? "monthly";
+              const savedPaymentId = initial.plan.bills.find(
+                (row) => row.id === bill.id,
+              )?.paymentId;
+              const selectedPaymentId =
+                bill.paymentId &&
+                bill.paymentId === savedPaymentId &&
+                match?.transactionId
+                  ? match.transactionId
+                  : bill.paymentId;
+              const payment = billPayments.find(
+                (payment) => payment.id === selectedPaymentId,
+              );
+              const paidOrPending =
+                payment ||
+                (!bill.paymentId &&
+                  (bill.status !== "unpaid" ||
+                    (match?.autoMatched &&
+                      match.transactionId &&
+                      !claimedPayments.has(match.transactionId) &&
+                      !bill.rejectedPaymentIds?.includes(
+                        match.transactionId,
+                      ))));
+              const nextDue = nextBillDueDate(
+                bill,
+                ctx.month,
+                Boolean(due && paidOrPending),
+              );
+              let monthlyEquivalent: string | null = null;
+              if (cadence !== "monthly" && bill.amount) {
+                try {
+                  monthlyEquivalent = formatMoney(
+                    Math.round(money(bill.amount) / billCadenceMonths[cadence]),
+                    ctx.currency,
+                  );
+                } catch {
+                  // The form reports invalid amounts when saving.
+                }
+              }
               return (
                 <div className="bill-edit-card" key={bill.id}>
                   <div className="bill-edit-row">
@@ -629,7 +686,14 @@ function PlanForm({
                       Payment status
                       <select
                         aria-label={`Bill status ${index + 1}`}
-                        value={bill.status}
+                        value={
+                          payment
+                            ? payment.status === "BOOK"
+                              ? "paid"
+                              : "pending"
+                            : bill.status
+                        }
+                        disabled={!due || Boolean(bill.paymentId)}
                         onChange={(event) =>
                           change({
                             status: event.target
@@ -660,6 +724,52 @@ function PlanForm({
                   </div>
                   <div className="bill-match-row">
                     <label>
+                      Cadence
+                      <select
+                        aria-label={`Bill cadence ${index + 1}`}
+                        value={cadence}
+                        onChange={(event) => {
+                          const cadence = event.target
+                            .value as RecurringCadence;
+                          change({
+                            cadence,
+                            dueMonth:
+                              cadence === "monthly"
+                                ? null
+                                : bill.dueMonth || ctx.month,
+                          });
+                        }}
+                      >
+                        <option value="monthly">Monthly</option>
+                        <option value="quarterly">Quarterly</option>
+                        <option value="yearly">Yearly</option>
+                      </select>
+                    </label>
+                    {cadence !== "monthly" && (
+                      <label>
+                        First due month
+                        <input
+                          type="month"
+                          aria-label={`Bill first due month ${index + 1}`}
+                          value={bill.dueMonth || ""}
+                          required
+                          onChange={(event) =>
+                            change({ dueMonth: event.target.value })
+                          }
+                        />
+                      </label>
+                    )}
+                  </div>
+                  {nextDue && (
+                    <p className="form-help">
+                      {due && !paidOrPending ? "Due this month" : "Next due"}{" "}
+                      {nextDue}
+                      {monthlyEquivalent &&
+                        ` · Monthly equivalent ${monthlyEquivalent}`}
+                    </p>
+                  )}
+                  <div className="bill-match-row">
+                    <label>
                       Match merchant
                       <input
                         maxLength={200}
@@ -684,45 +794,17 @@ function PlanForm({
                       />
                     </label>
                   </div>
-                  {match?.autoMatched && (
-                    <div className="bill-match-status">
-                      <Badge
-                        variant={
-                          match.effectiveStatus === "paid"
-                            ? "success"
-                            : "warning"
-                        }
-                      >
-                        {match.effectiveStatus === "paid"
-                          ? "Auto-paid"
-                          : "Auto-pending"}
-                      </Badge>
-                      <span>
-                        Matched{" "}
-                        {match.matchedAmount !== null
-                          ? formatMoney(match.matchedAmount, ctx.currency)
-                          : ""}
-                        {match.matchedDate
-                          ? ` on ${shortDate(match.matchedDate)}`
-                          : ""}
-                        {match.matchedMerchant
-                          ? ` · ${match.matchedMerchant}`
-                          : ""}
-                      </span>
-                      {match.transactionId && (
-                        <button
-                          type="button"
-                          className="inline-link"
-                          onClick={() =>
-                            ctx.navigate(
-                              `/transactions/${match.transactionId}?returnTo=/goals`,
-                            )
-                          }
-                        >
-                          View payment
-                        </button>
-                      )}
-                    </div>
+                  {due && (
+                    <BillPaymentControls
+                      bill={bill}
+                      index={index}
+                      match={match}
+                      payments={billPayments}
+                      selectedPaymentId={selectedPaymentId}
+                      claimedPayments={claimedPayments}
+                      context={ctx}
+                      change={change}
+                    />
                   )}
                 </div>
               );
@@ -792,6 +874,169 @@ function PlanForm({
         </div>
       </form>
     </section>
+  );
+}
+
+function BillPaymentControls({
+  bill,
+  index,
+  match,
+  payments,
+  selectedPaymentId,
+  claimedPayments,
+  context,
+  change,
+}: {
+  bill: DraftBill;
+  index: number;
+  match?: BillMatchResult;
+  payments: BillPayment[];
+  selectedPaymentId?: string | null;
+  claimedPayments: Map<string, string>;
+  context: AppContext;
+  change: (values: Partial<DraftBill>) => void;
+}) {
+  const available = payments.filter(
+    (payment) =>
+      !claimedPayments.has(payment.id) ||
+      claimedPayments.get(payment.id) === bill.id,
+  );
+  const rejected = new Set(bill.rejectedPaymentIds);
+  const candidates = new Set(match?.candidateIds);
+  const autoId =
+    !bill.paymentId &&
+    bill.status === "unpaid" &&
+    match?.autoMatched &&
+    match.transactionId &&
+    !rejected.has(match.transactionId) &&
+    !claimedPayments.has(match.transactionId)
+      ? match.transactionId
+      : null;
+  const linked = available.find((payment) => payment.id === selectedPaymentId);
+  const suggestions = bill.paymentId
+    ? []
+    : available.filter(
+        (payment) =>
+          !rejected.has(payment.id) &&
+          (autoId ? payment.id === autoId : candidates.has(payment.id)),
+      );
+  const paymentLabel = (payment: BillPayment) =>
+    `${payment.merchant} · ${formatMoney(payment.amount, context.currency)} · ${payment.date ?? "Date unavailable"}${payment.status === "PDNG" ? " · Pending" : ""}`;
+  const viewPayment = (id: string) =>
+    context.navigate(`/transactions/${id}?returnTo=/goals`);
+
+  return (
+    <>
+      <div className="bill-match-row">
+        <label>
+          Linked payment
+          <select
+            aria-label={`Linked payment for bill ${index + 1}`}
+            value={selectedPaymentId || ""}
+            onChange={(event) => {
+              const paymentId = event.target.value || null;
+              change({
+                paymentId,
+                rejectedPaymentIds: (bill.rejectedPaymentIds ?? []).filter(
+                  (id) => id !== paymentId,
+                ),
+              });
+            }}
+          >
+            <option value="">No confirmed payment</option>
+            {selectedPaymentId && !linked && (
+              <option value={selectedPaymentId}>Payment unavailable</option>
+            )}
+            {available.map((payment) => (
+              <option key={payment.id} value={payment.id}>
+                {candidates.has(payment.id) && !rejected.has(payment.id)
+                  ? "Suggested · "
+                  : ""}
+                {paymentLabel(payment)}
+              </option>
+            ))}
+          </select>
+        </label>
+      </div>
+      {linked && (
+        <div className="bill-match-status">
+          <Badge variant={linked.status === "BOOK" ? "success" : "warning"}>
+            {linked.status === "BOOK" ? "Linked · booked" : "Linked · pending"}
+          </Badge>
+          <button
+            type="button"
+            className="inline-link"
+            onClick={() => viewPayment(linked.id)}
+          >
+            View payment
+          </button>
+        </div>
+      )}
+      {bill.paymentId && !linked && (
+        <p className="form-help">
+          The linked payment is unavailable or claimed by another bill. This
+          bill remains reserved.
+        </p>
+      )}
+      {!bill.paymentId && bill.status === "paid" && (
+        <p className="form-help">
+          Marked booked manually. Link the payment to exclude its actual
+          category allocations from daily pace.
+        </p>
+      )}
+      {!bill.paymentId &&
+        bill.status === "unpaid" &&
+        suggestions.length > 0 &&
+        match?.review === "ambiguous" && (
+          <p className="form-help">
+            Possible payment conflict. This bill remains reserved until you
+            confirm a payment.
+          </p>
+        )}
+      {!bill.paymentId &&
+        bill.status === "unpaid" &&
+        suggestions.length > 0 &&
+        match?.review === "unlikely" && (
+          <p className="form-help">
+            Review the suggested payment before linking it to this bill.
+          </p>
+        )}
+      {suggestions.map((payment) => (
+        <div key={payment.id} className="bill-match-status">
+          {payment.id === autoId && (
+            <Badge variant={payment.status === "BOOK" ? "success" : "warning"}>
+              {payment.status === "BOOK" ? "Auto-paid" : "Auto-pending"}
+            </Badge>
+          )}
+          <span>{paymentLabel(payment)}</span>
+          <button
+            type="button"
+            className="inline-link"
+            onClick={() => viewPayment(payment.id)}
+          >
+            View payment
+          </button>
+          <button
+            type="button"
+            className="inline-link"
+            onClick={() =>
+              change({ rejectedPaymentIds: [...rejected, payment.id] })
+            }
+          >
+            Reject match
+          </button>
+        </div>
+      ))}
+      {!bill.paymentId && rejected.size > 0 && (
+        <button
+          type="button"
+          className="inline-link"
+          onClick={() => change({ rejectedPaymentIds: [] })}
+        >
+          Restore rejected matches
+        </button>
+      )}
+    </>
   );
 }
 

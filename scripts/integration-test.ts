@@ -764,6 +764,201 @@ try {
     },
   );
   await check(
+    "bill payment allocation and settlement preserve actuals and reserve ambiguous obligations",
+    async () => {
+      const { saveSpendingPlan, loadSpendingPlan, financialOverview } =
+        await import("../src/server/spending-plan");
+      const { emptyPlan } = await import("../src/lib/spending-plan");
+      const today = new Intl.DateTimeFormat("sv-SE", {
+        timeZone: config.timeZone,
+      }).format(new Date());
+      const month = today.slice(0, 7);
+      const currency = "ISK";
+      const [account] = await query(
+        "INSERT INTO accounts(identification_hash,name,currency) VALUES('bill-allocations-test','Bill allocation test',$1) RETURNING id",
+        [currency],
+      );
+      const add = async (
+        merchant: string,
+        amount: number,
+        status: "BOOK" | "PDNG" = "BOOK",
+        excluded = false,
+      ) => {
+        const [row] = await query<{ id: string }>(
+          `INSERT INTO transactions(account_id,source_key,amount,kind,status,booked_at,merchant,currency,forecast_excluded)
+           VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id`,
+          [
+            account.id,
+            randomUUID(),
+            amount,
+            amount > 0 ? "refund" : "expense",
+            status,
+            today,
+            merchant,
+            currency,
+            excluded,
+          ],
+        );
+        return row.id;
+      };
+      const allocations = (id: string, rows: [string, number][]) =>
+        transaction(async (db) => {
+          for (const [category, amount] of rows)
+            await db.query(
+              "INSERT INTO allocations VALUES($1,$2,$3,'manual')",
+              [id, category, amount],
+            );
+        });
+      const base = {
+        ...emptyPlan(),
+        spendingLimit: 20000,
+        cashBalance: 20000,
+        budgets: [{ categoryId: "housing", amount: 10000, flexible: true }],
+      };
+      const bill = {
+        id: randomUUID(),
+        name: "Synthetic provider",
+        amount: 4000,
+        dueDay: Number(today.slice(8, 10)),
+        status: "paid" as const,
+        categoryId: "housing",
+        matchMerchant: "Synthetic provider",
+      };
+      const second = { ...bill, id: randomUUID(), status: "unpaid" as const };
+      try {
+        const oneOff = await add("Synthetic one-off", -5000, "BOOK", true);
+        await allocations(oneOff, [["transport", 5000]]);
+        const paid = await add(bill.name, -4000);
+        await allocations(paid, [
+          ["transport", 3000],
+          ["groceries", 1000],
+        ]);
+        const everyday = await add("Synthetic everyday", -4000);
+        await allocations(everyday, [["transport", 4000]]);
+        const refund = await add(
+          "Synthetic one-off refund",
+          1000,
+          "BOOK",
+          true,
+        );
+        await allocations(refund, [["transport", -1000]]);
+        await saveSpendingPlan(
+          month,
+          currency,
+          {
+            ...base,
+            bills: [bill, second],
+          },
+          (await loadSpendingPlan(month, currency)).revisions,
+        );
+        const overview = () => financialOverview(month, currency);
+        const manual = await overview();
+        assert.equal(manual.spending, 12000);
+        assert.equal(manual.outlook.variableSpent, 8000);
+        assert.equal(manual.outlook.unpaidTotal, 4000);
+        assert.equal(manual.outlook.allowance, 4000);
+        assert.equal(manual.outlook.cashBeforePayday, 16000);
+        assert.equal(manual.billMatches[1].review, "ambiguous");
+        assert.deepEqual(manual.billMatches[1].candidateIds, [paid]);
+
+        await saveSpendingPlan(
+          month,
+          currency,
+          {
+            ...base,
+            bills: [{ ...bill, paymentId: paid }, second],
+          },
+          (await loadSpendingPlan(month, currency)).revisions,
+        );
+        const distinct = await overview();
+        assert.equal(distinct.spending, 12000);
+        assert.equal(distinct.outlook.variableSpent, 4000);
+        assert.deepEqual(
+          distinct.categories
+            .filter((category) =>
+              ["transport", "groceries", "housing"].includes(category.id),
+            )
+            .map(({ id, amount, excludedPaceAmount }) => [
+              id,
+              amount,
+              excludedPaceAmount,
+            ])
+            .sort(),
+          [
+            ["groceries", 1000, 1000],
+            ["housing", 0, 0],
+            ["transport", 11000, 7000],
+          ],
+        );
+        await query(
+          "UPDATE transactions SET forecast_excluded=true WHERE id=$1",
+          [paid],
+        );
+        const overlap = await overview();
+        assert.equal(
+          overlap.outlook.variableSpent,
+          distinct.outlook.variableSpent,
+        );
+        assert.equal(
+          overlap.outlook.forecastSpending,
+          distinct.outlook.forecastSpending,
+        );
+        assert.deepEqual(
+          overlap.outlook.categories.map(({ projected }) => projected),
+          distinct.outlook.categories.map(({ projected }) => projected),
+        );
+
+        const pending = await add(bill.name, -4000, "PDNG");
+        await saveSpendingPlan(
+          month,
+          currency,
+          {
+            ...base,
+            bills: [
+              { ...bill, paymentId: paid },
+              { ...second, paymentId: pending, status: "pending" },
+            ],
+          },
+          (await loadSpendingPlan(month, currency)).revisions,
+        );
+        const waiting = await overview();
+        assert.equal(waiting.pending.spending, 4000);
+        assert.equal(waiting.outlook.unpaidTotal, 0);
+        assert.equal(waiting.outlook.allowance, manual.outlook.allowance);
+        assert.equal(
+          waiting.outlook.cashBeforePayday,
+          manual.outlook.cashBeforePayday,
+        );
+        const booked = await add(bill.name, -4000);
+        await allocations(booked, [["transport", 4000]]);
+        await query(
+          "UPDATE transactions SET status='SUPERSEDED',settled_by=$2 WHERE id=$1",
+          [pending, booked],
+        );
+        const settled = await overview();
+        assert.equal(settled.billMatches[1].transactionId, booked);
+        assert.equal(settled.billMatches[1].effectiveStatus, "paid");
+        assert.equal(settled.pending.spending, 0);
+        assert.equal(settled.outlook.allowance, waiting.outlook.allowance);
+        assert.equal(
+          settled.outlook.forecastSpending,
+          waiting.outlook.forecastSpending,
+        );
+      } finally {
+        await query("DELETE FROM transactions WHERE account_id=$1", [
+          account.id,
+        ]);
+        await query("DELETE FROM accounts WHERE id=$1", [account.id]);
+        await query("DELETE FROM settings WHERE key=ANY($1::text[])", [
+          [
+            `spending-plan:${currency}:${month}`,
+            `annual-goals:${currency}:${month.slice(0, 4)}`,
+          ],
+        ]);
+      }
+    },
+  );
+  await check(
     "merchant aliases group history and future imports, preserve originals, and allow reversible edits",
     async () => {
       const { merchantGroups, saveMerchantGroup, deleteMerchantGroup } =
@@ -5158,6 +5353,45 @@ KUUPÄEV: 02.10.2026`;
         );
         ownerSeeded = true;
 
+        const { emptyPlan } = await import("../src/lib/spending-plan");
+        const annualBill = {
+          id: randomUUID(),
+          name: "Synthetic annual bill",
+          cadence: "yearly",
+          dueMonth: "2028-02",
+          dueDay: 31,
+          amount: 12000,
+          status: "unpaid",
+          categoryId: null,
+          rejectedPaymentIds: [],
+        };
+        const planningPeriod = { month: "2028-01", currency: "NZD" };
+        const plan = { ...emptyPlan(), bills: [annualBill] };
+        await successful("save_spending_plan", {
+          body: { ...planningPeriod, plan },
+        });
+        const planRead = await successful("get_spending_plan", planningPeriod);
+        assert.deepEqual(planRead.plan, plan);
+        const inherited = await successful("get_spending_plan", {
+          ...planningPeriod,
+          month: "2028-02",
+        });
+        assert.deepEqual(inherited.plan, {
+          ...plan,
+          bills: [{ ...annualBill, paymentId: null }],
+        });
+        const invalidBill = { ...annualBill, dueMonth: null };
+        assert.ok(
+          (
+            await call("save_spending_plan", {
+              body: {
+                ...planningPeriod,
+                plan: { ...plan, bills: [invalidBill] },
+              },
+            })
+          ).isError,
+        );
+
         const transportReply = await handleApi(
           new NextRequest(new URL("/api/categories", base), {
             method: "POST",
@@ -5403,6 +5637,9 @@ KUUPÄEV: 02.10.2026`;
         }
       } finally {
         if (ownerSeeded) await query("DELETE FROM owner WHERE id=1");
+        await query(
+          "DELETE FROM settings WHERE key IN ('spending-plan:NZD:2028-01','annual-goals:NZD:2028')",
+        );
         await client.close();
         config.mcpWriteToken = previousWriteToken;
       }

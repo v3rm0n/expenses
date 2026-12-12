@@ -5,6 +5,7 @@ import {
   spendingOutlook,
   syncedCashBalance,
   monthTiming,
+  copyBillToAnotherMonth,
   type AccountBalanceSnapshot,
   type SpendingPlan,
   type SpendingPlanRevisions,
@@ -14,7 +15,11 @@ import {
 } from "../lib/spending-plan";
 import { dateInTimeZone } from "../lib/dates";
 import { validDate } from "../lib/money";
-import { matchBillsToTransactions } from "../lib/recurring";
+import {
+  eligibleBillPayments,
+  matchBillsToTransactions,
+  recurringCadences,
+} from "../lib/recurring";
 import { pool, query, transaction, type DB } from "./db";
 import { config } from "./config";
 import {
@@ -76,8 +81,26 @@ export const spendingPlanSchema = z
             name: z.string().trim().min(1).max(100),
             amount: amount.positive(),
             dueDay: z.number().int().min(1).max(31),
+            cadence: z.enum(recurringCadences).optional(),
+            dueMonth: z
+              .string()
+              .regex(/^[1-9]\d{3}-(0[1-9]|1[0-2])$/)
+              .nullable()
+              .optional()
+              .describe(
+                "First due month (YYYY-MM) for quarterly and yearly bills.",
+              ),
             status: z.enum(["unpaid", "pending", "paid"]),
             categoryId: category.nullable(),
+            paymentId: z
+              .uuid()
+              .nullable()
+              .optional()
+              .describe("Owner-confirmed payment for this month's bill."),
+            rejectedPaymentIds: z
+              .array(z.uuid())
+              .optional()
+              .describe("Payments rejected as matches for this month's bill."),
             matchMerchant: z
               .string()
               .trim()
@@ -93,7 +116,15 @@ export const spendingPlanSchema = z
               .nullable()
               .optional(),
           })
-          .strict(),
+          .strict()
+          .refine(
+            (bill) =>
+              !bill.cadence || bill.cadence === "monthly" || bill.dueMonth,
+            {
+              path: ["dueMonth"],
+              message: "Choose the first due month for this bill.",
+            },
+          ),
       )
       .max(100),
   })
@@ -112,6 +143,15 @@ export const spendingPlanSchema = z
       ctx.addIssue({
         code: "custom",
         message: "Bills must have unique IDs.",
+        path: ["bills"],
+      });
+    const confirmedPayments = plan.bills.flatMap((bill) =>
+      bill.paymentId ? [bill.paymentId.toLowerCase()] : [],
+    );
+    if (new Set(confirmedPayments).size !== confirmedPayments.length)
+      ctx.addIssue({
+        code: "custom",
+        message: "A payment can be linked to only one bill.",
         path: ["bills"],
       });
   });
@@ -160,10 +200,7 @@ export async function loadSpendingPlan(
         ...inherited.value.plan,
         cashBalance: null,
         nextPayday: null,
-        bills: (inherited.value.plan.bills || []).map((bill) => ({
-          ...bill,
-          status: "unpaid" as const,
-        })),
+        bills: (inherited.value.plan.bills || []).map(copyBillToAnotherMonth),
       }
     : undefined;
   const plan: SpendingPlan = {
@@ -288,14 +325,12 @@ export async function financialOverview(
     totalsRows,
     contributions,
     trend,
-    allocatedCategories,
     uncategorizedRows,
     cashRows,
     annual,
     pendingRows,
     comparisonRows,
     categoryRows,
-    oneOffRows,
     bankAccounts,
     matchableTransactions,
   ] = await Promise.all([
@@ -310,14 +345,6 @@ export async function financialOverview(
     ),
     contributionTotals(currency, from, to),
     monthlyTrend(month, currency, 6),
-    query<{ id: string; amount: number }>(
-      `SELECT a.category_id AS id,sum(a.amount)::bigint AS amount
-       FROM ledger_allocations a JOIN ledger_transactions t ON t.id=a.transaction_id
-       WHERE t.status='BOOK' AND t.kind IN ('expense','refund') AND t.currency=$1
-         AND t.booked_at >= $2 AND t.booked_at < $3
-       GROUP BY a.category_id`,
-      [currency, from, to],
-    ),
     query<{ amount: number; count: number }>(
       `SELECT coalesce(sum(a.amount),0)::bigint AS amount,count(distinct t.id)::int AS count
        FROM ledger_allocations a JOIN ledger_transactions t ON t.id=a.transaction_id
@@ -357,15 +384,6 @@ export async function financialOverview(
     query<PlanCategory>(
       "SELECT id,name,color,0::bigint AS amount FROM categories ORDER BY name",
     ),
-    query<{ category_id: string; amount: number }>(
-      `SELECT a.category_id,sum(a.amount)::bigint AS amount
-       FROM ledger_transactions t JOIN transactions original ON original.id=t.id
-       JOIN ledger_allocations a ON a.transaction_id=t.id
-       WHERE t.status='BOOK' AND t.kind IN ('expense','refund') AND t.currency=$1
-         AND t.booked_at >= $2 AND t.booked_at < $3 AND original.forecast_excluded
-       GROUP BY a.category_id`,
-      [currency, from, to],
-    ),
     query<AccountBalanceSnapshot>(
       `SELECT a.source,a.ignored,a.currency,a.balance,a.balance_refreshed_at,a.balance_error,
         a.provider_uid IS NOT NULL AS linked,
@@ -381,38 +399,70 @@ export async function financialOverview(
     monthBillMatchTransactions(month, currency, today),
   ]);
   const totals = totalsRows[0];
-  const categories = categoryRows.map((row) => ({
-    ...row,
-    amount: allocatedCategories.find((item) => item.id === row.id)?.amount ?? 0,
-    oneOffAmount:
-      oneOffRows.find((item) => item.category_id === row.id)?.amount ?? 0,
-  }));
   const bankCash =
     saved.plan.cashBalance === null
       ? syncedCashBalance(bankAccounts, currency, now.getTime())
       : null;
   const derivedCash = bankCash?.amount ?? null;
+  const matchOptions = {
+    currency,
+    month,
+    allowPending: timing.status === "current",
+  };
   const billMatches = matchBillsToTransactions(
     saved.plan.bills,
     matchableTransactions,
-    {
-      currency,
-      month,
-      allowPending: timing.status === "current",
-    },
+    matchOptions,
   );
+  const billPayments = eligibleBillPayments(
+    matchableTransactions,
+    matchOptions,
+  ).map(({ id, merchant, merchantGroup, amount, date, status }) => ({
+    id,
+    merchant: merchantGroup || merchant,
+    amount: Math.abs(amount),
+    date,
+    status,
+  }));
+  const paidPaymentIds = billMatches.flatMap((match) =>
+    match.effectiveStatus === "paid" && match.transactionId
+      ? [match.transactionId]
+      : [],
+  );
+  const allocatedCategories = await query<{
+    id: string;
+    amount: number;
+    one_off_amount: number;
+    excluded_pace_amount: number;
+  }>(
+    `SELECT a.category_id AS id, sum(a.amount)::bigint AS amount,
+        coalesce(sum(a.amount) FILTER (WHERE original.forecast_excluded),0)::bigint AS one_off_amount,
+        coalesce(sum(a.amount) FILTER (
+          WHERE original.forecast_excluded OR t.id=ANY($4::uuid[])
+        ),0)::bigint AS excluded_pace_amount
+       FROM ledger_allocations a JOIN ledger_transactions t ON t.id=a.transaction_id
+       JOIN transactions original ON original.id=t.id
+       WHERE t.status='BOOK' AND t.kind IN ('expense','refund') AND t.currency=$1
+         AND t.booked_at >= $2 AND t.booked_at < $3
+       GROUP BY a.category_id`,
+    [currency, from, to, paidPaymentIds],
+  );
+  const allocationsByCategory = new Map(
+    allocatedCategories.map((row) => [row.id, row]),
+  );
+  const categories = categoryRows.map((row) => {
+    const allocation = allocationsByCategory.get(row.id);
+    return {
+      ...row,
+      amount: allocation?.amount ?? 0,
+      oneOffAmount: allocation?.one_off_amount ?? 0,
+      excludedPaceAmount: allocation?.excluded_pace_amount ?? 0,
+    };
+  });
   const billMatchById = new Map(billMatches.map((item) => [item.billId, item]));
   const effectiveBills = saved.plan.bills.map((bill) => {
     const match = billMatchById.get(bill.id);
-    if (!match?.autoMatched) return bill;
-    return {
-      ...bill,
-      status: match.effectiveStatus,
-      amount:
-        match.effectiveStatus === "paid" && match.matchedAmount !== null
-          ? match.matchedAmount
-          : bill.amount,
-    };
+    return match ? { ...bill, status: match.effectiveStatus } : bill;
   });
   const effectivePlan: SpendingPlan = {
     ...saved.plan,
@@ -437,6 +487,7 @@ export async function financialOverview(
     ...saved,
     billMatches,
     bankCash,
+    billPayments,
     cashBalanceSource:
       saved.plan.cashBalance !== null
         ? "manual"
