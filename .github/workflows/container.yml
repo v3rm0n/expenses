@@ -74,6 +74,11 @@ jobs:
       - name: Install PostgreSQL 17 client and OCR fonts
         if: matrix.suite == 'Accounting and integration tests'
         run: |
+          # Ubuntu 24.04's default client predates the PostgreSQL 17 test server.
+          key=/etc/apt/keyrings/expenses-pgdg.asc
+          curl -fsSL --retry 3 https://www.postgresql.org/media/keys/ACCC4CF8.asc -o "$RUNNER_TEMP/pgdg.asc"
+          sudo install -Dm644 "$RUNNER_TEMP/pgdg.asc" "$key"
+          echo "deb [signed-by=$key] https://apt.postgresql.org/pub/repos/apt noble-pgdg main" | sudo tee /etc/apt/sources.list.d/expenses-pgdg.list
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends postgresql-client-17 fonts-dejavu-core
           echo "/usr/lib/postgresql/17/bin" >> "$GITHUB_PATH"
