@@ -340,6 +340,7 @@ npm test
 npm run build
 npm run test:accounting
 npm run test:ledger
+BACKUP_TEST_DATABASE_URL="$DATABASE_URL" npm run test:backup
 npm run test:integration
 npm run test:e2e
 ```

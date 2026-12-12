@@ -17,6 +17,9 @@
 !scripts/docker.ts
 !scripts/setup.ts
 !scripts/migrate.ts
+!scripts/backup.ts
+!scripts/restore.ts
+!scripts/archive.ts
 
 # Exclude private files even when placed inside an allowed directory.
 **/.env*

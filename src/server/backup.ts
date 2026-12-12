@@ -35,7 +35,7 @@ import { AppError } from "./errors";
 const exec = promisify(execFile);
 export const BACKUP_MAGIC = Buffer.from("EXPENSES1");
 const BACKUP_SCHEDULE_KEY = "backup:schedule";
-export const BACKUP_LOCK_ID = 4317005;
+export const BACKUP_LOCK_ID = 4317007;
 
 export async function writeBackup(
   databaseUrl: string,
