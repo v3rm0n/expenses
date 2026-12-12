@@ -61,7 +61,7 @@ async function maintenance() {
   ))
     await enqueue("receipt-parse", { receiptId: receipt.id }, receipt.id);
   for (const email of await query(
-    "SELECT id FROM inbound_emails WHERE status='received'",
+    "SELECT id FROM inbound_emails WHERE resolved_at IS NULL AND (status='received' OR retry_requested)",
   ))
     await enqueue("email-parse", { emailId: email.id }, email.id);
   const [lidl] = await query("SELECT value FROM settings WHERE key='lidl'");

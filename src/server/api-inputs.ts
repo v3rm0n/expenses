@@ -57,6 +57,14 @@ export const apiInputs = {
       month: z.string(),
       currency: currencyInput,
       plan: z.unknown(),
+      revisions: z.strictObject({
+        monthly: z
+          .hash("sha256")
+          .describe("Monthly revision from the plan read."),
+        annual: z
+          .hash("sha256")
+          .describe("Annual revision from the plan read."),
+      }),
     })
     .strict(),
   recurringDismiss: z
@@ -113,6 +121,7 @@ export const apiInputs = {
       similarPattern: z.string().trim().max(200).optional(),
     })
     .strict(),
+  transactionNote: z.object({ note: z.string().max(2000) }).strict(),
   transactionUpdate: z.object({
     kind: z.enum([
       "expense",
@@ -123,7 +132,7 @@ export const apiInputs = {
       "investment",
       "pension",
     ]),
-    note: z.string().max(2000).default(""),
+    note: z.string().max(2000).optional(),
     automatic: z.boolean().default(false),
     similarPattern: z.string().trim().max(200).optional(),
     similarIncludeManual: z.boolean().default(false),
@@ -209,6 +218,7 @@ export const apiInputs = {
           consent: z.boolean(),
           sync: z.boolean(),
           worker: z.boolean(),
+          backup: z.boolean().optional(),
           budget: z.boolean(),
         })
         .strict(),

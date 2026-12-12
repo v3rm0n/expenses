@@ -155,6 +155,18 @@ export function FinancialOverviewView({
         ? "monthly spending limit"
         : "monthly net spending";
   const current = outlook.status === "current";
+  const bankCash = data.bankCash;
+  const excludedWallets = bankCash
+    ? bankCash.inactive + bankCash.stale + bankCash.missing
+    : 0;
+  const balanceIssues = [
+    bankCash?.missing ? `${bankCash.missing} missing or failed` : null,
+    bankCash?.stale ? `${bankCash.stale} stale` : null,
+    bankCash?.inactive ? `${bankCash.inactive} unlinked or inactive` : null,
+  ]
+    .filter(Boolean)
+    .join(", ");
+
   const past = outlook.status === "past";
   const allowance = outlook.allowance;
   const overrun = outlook.forecastOverrun ?? 0;
@@ -192,10 +204,10 @@ export function FinancialOverviewView({
   const billMatchById = new Map(
     (data.billMatches ?? []).map((item) => [item.billId, item]),
   );
-  const autoMatchedPendingBills = !past
+  const matchedPendingBills = !past
     ? data.plan.bills.flatMap((bill) => {
         const match = billMatchById.get(bill.id);
-        return match?.autoMatched && match.effectiveStatus === "pending"
+        return match?.transactionId && match.effectiveStatus === "pending"
           ? [{ bill, match }]
           : [];
       })
@@ -460,7 +472,7 @@ export function FinancialOverviewView({
         <section className="panel">
           <SectionTitle
             title={past ? "Recorded commitments" : "Upcoming commitments"}
-            description="Bills with a match rule update automatically from booked or pending payments so they are counted once."
+            description="Bills are reserved in their due month. Review uncertain payment matches in Goals."
             action={
               <TextLink onClick={() => ctx.navigate("/goals")}>
                 Manage bills
@@ -474,20 +486,26 @@ export function FinancialOverviewView({
                   <strong>{bill.name}</strong>
                   <small>
                     {shortDate(bill.date)}
-                    {current && bill.date < data.today
-                      ? " · overdue or not marked paid"
-                      : ""}
+                    {billMatchById.get(bill.id)?.review
+                      ? " · review payment in Goals"
+                      : current && bill.date < data.today
+                        ? " · overdue or not marked paid"
+                        : ""}
                   </small>
                 </div>
                 <strong>{fmt(bill.amount)}</strong>
               </div>
             ))}
-            {autoMatchedPendingBills.map(({ bill, match }) => (
+            {matchedPendingBills.map(({ bill, match }) => (
               <div key={bill.id} className="commitment-auto-pending">
                 <div>
                   <span className="commitment-title">
                     <strong>{bill.name}</strong>
-                    <Badge variant="warning">Pending · auto-matched</Badge>
+                    <Badge variant="warning">
+                      {match.autoMatched
+                        ? "Pending · auto-matched"
+                        : "Pending · linked"}
+                    </Badge>
                   </span>
                   <small>
                     {match.matchedDate
@@ -534,7 +552,7 @@ export function FinancialOverviewView({
               </div>
             )}
             {!outlook.unpaidBills.length &&
-              !autoMatchedPendingBills.length &&
+              !matchedPendingBills.length &&
               (past ||
                 outlook.investment.remaining + outlook.pension.remaining ===
                   0) && (
@@ -572,11 +590,14 @@ export function FinancialOverviewView({
                     : `${fmt(outlook.cashBeforePayday)} left after recorded bills, pending payments, and buffer.`}
               </p>
               <small>
-                {data.cashBalanceSource === "bank"
-                  ? "Using synced bank balances. "
-                  : data.cashUpdatedAt
-                    ? `Cash balance entered ${dateTime(data.cashUpdatedAt)}. `
+                {bankCash?.included
+                  ? `Using ${excludedWallets ? "partial bank balances" : "bank balances"} refreshed since ${dateTime(bankCash.refreshedAt, ctx.state.timeZone)}. `
+                  : data.cashBalanceSource === "manual" && data.cashUpdatedAt
+                    ? `Cash balance entered ${dateTime(data.cashUpdatedAt, ctx.state.timeZone)}. `
                     : ""}
+                {excludedWallets > 0 && `Wallets excluded: ${balanceIssues}. `}
+                {!!bankCash?.available &&
+                  "For wallets that only report an available balance, the check assumes the bank already deducted their holds. Coverage may differ if the bank handles holds another way. "}
                 This check excludes income not yet received and contributions
                 without a due date.
                 {data.plan.nextPayday &&
@@ -685,7 +706,7 @@ export function FinancialOverviewView({
       <p className={`planning-footnote ${stale ? "negative" : ""}`}>
         {bankAccounts.length
           ? syncs.length
-            ? `Oldest account sync: ${dateTime(syncs[0])}. ${stale ? "Some accounts are missing a recent sync. Refresh Connections before relying on estimates. " : ""}`
+            ? `Oldest account sync: ${dateTime(syncs[0], ctx.state.timeZone)}. ${stale ? "Some accounts are missing a recent sync. Refresh Connections before relying on estimates. " : ""}`
             : "Bank accounts have not been synced. "
           : "Based on manual entries. "}
         Forecasts extend everyday spending only. Fixed and occasional
@@ -739,7 +760,10 @@ export function ReceiptCoverage({ context: ctx }: { context: AppContext }) {
   const { data, error } = useData<{
     receipt_required_count: number;
     receipt_count: number;
+    receipt_partial_count: number;
+    receipt_invalid_count: number;
     receipt_excluded_count: number;
+    receipt_pending_count: number;
   }>(
     `overview?month=${ctx.month}&currency=${ctx.currency}`,
     ctx.revision,
@@ -753,16 +777,36 @@ export function ReceiptCoverage({ context: ctx }: { context: AppContext }) {
     <section className="panel receipt-coverage-summary">
       <SectionTitle
         title="Receipt coverage"
-        description={`${monthLabel(ctx.month)} · ${ctx.currency} · ${data.receipt_required_count ? `${data.receipt_count} of ${data.receipt_required_count} required payments linked (${percent}%)` : "No receipts required"}${data.receipt_excluded_count ? ` · ${data.receipt_excluded_count} exempt payments` : ""}`}
+        description={[
+          monthLabel(ctx.month),
+          ctx.currency,
+          data.receipt_required_count
+            ? `${data.receipt_count} of ${data.receipt_required_count} required payments complete (${percent}%)`
+            : "No receipts required",
+          data.receipt_partial_count
+            ? `${data.receipt_partial_count} partial`
+            : "",
+          data.receipt_invalid_count
+            ? `${data.receipt_invalid_count} to validate`
+            : "",
+          data.receipt_excluded_count
+            ? `${data.receipt_excluded_count} exempt`
+            : "",
+          data.receipt_pending_count
+            ? `${data.receipt_pending_count} pending`
+            : "",
+        ]
+          .filter(Boolean)
+          .join(" · ")}
         action={
           <TextLink
             onClick={() =>
               ctx.navigate(
-                `/transactions?month=${ctx.month}&currency=${ctx.currency}&receipt=missing`,
+                `/transactions?month=${ctx.month}&currency=${ctx.currency}&receipt=missing&status=BOOK`,
               )
             }
           >
-            Find missing receipts
+            Find outstanding receipts
           </TextLink>
         }
       />

@@ -100,13 +100,16 @@ export function ProductInsightsPanel({
     updateQuery({ category: "", retailer: "", search: "", product: "" });
 
   const returnTo = `/receipts?${searchParams.toString()}`;
-  const fmt = (value: number) => formatMoney(value, ctx.currency);
+  const fmt = (value: number | null) =>
+    value === null ? "—" : formatMoney(value, ctx.currency);
+  const unitPrice = (value: number | null, basis: string | null) =>
+    value === null ? "—" : `${fmt(value)} / ${basis}`;
 
   return (
     <section className="panel">
       <SectionTitle
         title="Product insights"
-        description="Track top itemized purchases, compare store prices, and inspect price history across receipts."
+        description="Net spend includes receipt adjustments. Prices use comparable quantities from validated receipts."
       />
       <div className="transaction-search">
         <label className="search-field">
@@ -243,7 +246,7 @@ export function ProductInsightsPanel({
             <strong>{data.totalItems}</strong>
           </div>
           <div>
-            <span>Itemized spend</span>
+            <span>Net itemized spend</span>
             <strong>{fmt(data.totalSpend)}</strong>
           </div>
         </div>
@@ -311,7 +314,7 @@ export function ProductInsightsPanel({
                       </td>
                       <td className="right nowrap">{product.purchaseCount}</td>
                       <td className="right amount nowrap">
-                        {fmt(product.averagePrice)}
+                        {unitPrice(product.averagePrice, product.priceBasis)}
                       </td>
                       <td className="right amount nowrap muted">
                         {product.minPrice === product.maxPrice
@@ -351,23 +354,18 @@ export function ProductInsightsPanel({
                             <div className="product-detail-panel">
                               {detail.retailers.length > 0 && (
                                 <div className="product-detail-section">
-                                  <h3>Store comparison</h3>
+                                  <h3>Store comparison by unit</h3>
                                   <div className="product-retailer-grid">
-                                    {detail.retailers.map((store, idx) => (
+                                    {detail.retailers.map((store) => (
                                       <div
-                                        key={store.retailer}
+                                        key={`${store.retailer}-${store.priceBasis}`}
                                         className="product-retailer-card"
                                       >
                                         <div className="product-retailer-head">
                                           <strong>
                                             {retailerLabel(store.retailer)}
                                           </strong>
-                                          {idx === 0 &&
-                                            detail.retailers.length > 1 && (
-                                              <Badge variant="success">
-                                                Lowest avg
-                                              </Badge>
-                                            )}
+                                          <Badge>Per {store.priceBasis}</Badge>
                                         </div>
                                         <div className="product-retailer-stats">
                                           <span>
@@ -433,8 +431,17 @@ export function ProductInsightsPanel({
                                             </td>
                                             <td className="right amount nowrap">
                                               {point.unitPrice !== null
-                                                ? fmt(point.unitPrice)
-                                                : fmt(point.effectivePrice)}
+                                                ? unitPrice(
+                                                    point.unitPrice,
+                                                    point.priceBasis,
+                                                  )
+                                                : point.priceStatus ===
+                                                    "adjustment"
+                                                  ? "Adjustment"
+                                                  : point.priceStatus ===
+                                                      "unvalidated"
+                                                    ? "Unvalidated receipt"
+                                                    : "Unknown quantity or unit"}
                                             </td>
                                             <td className="right amount nowrap">
                                               {fmt(point.amount)}

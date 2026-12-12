@@ -11,18 +11,23 @@ import { digest } from "./crypto";
 import { AppError, publicError } from "./errors";
 import { parseReceipt } from "../lib/receipt-parser";
 import { normalize, matchingRule } from "../lib/classification";
+import { prorate } from "../lib/money";
 import type { Retailer, Rule } from "../lib/types";
 import { enqueue } from "./queue";
 import {
   applyAllocations,
   autoMatchReceipt,
   linkReceipt,
-  reclassify,
+  lockReceiptAllocations,
+  refreshReceiptAllocations,
+  replaceAllocations,
 } from "./ledger";
 import {
   recategorizeWoltDiscounts,
   type ReceiptOrderContext,
 } from "../lib/wolt-receipt";
+
+export { applyRulesToHistory } from "./rule-history";
 
 export const MAX_FILE_SIZE = 15 * 1024 * 1024;
 export function detectFile(buffer: Buffer, filename: string) {
@@ -124,6 +129,7 @@ export async function deleteReceipt(id: string) {
     // Wait for parsing and imports before deleting a canonical receipt and
     // its duplicates, so a parser cannot add a reference during deletion.
     await lockImportWindow(db, true);
+    await lockReceiptAllocations(db);
     const [receipt] = await query(
       "SELECT id FROM receipts WHERE id=$1 FOR UPDATE",
       [id],
@@ -326,6 +332,7 @@ export async function processReceipt(id: string) {
     }
     await transaction(async (db) => {
       const startDate = await lockImportWindow(db);
+      await lockReceiptAllocations(db);
       const [current] = await query(
         "SELECT manual FROM receipts WHERE id=$1 FOR UPDATE",
         [id],
@@ -363,6 +370,7 @@ export async function processReceipt(id: string) {
             "UPDATE receipts SET status='duplicate',duplicate_of=$2,text=$3 WHERE id=$1",
             [id, duplicate.id, text],
           );
+          await refreshReceiptAllocations([id], db);
           return;
         }
         if (duplicate) {
@@ -467,12 +475,7 @@ export async function processReceipt(id: string) {
         })),
         db,
       );
-      for (const link of await query(
-        "SELECT transaction_id FROM receipt_payments WHERE receipt_id=$1",
-        [id],
-        db,
-      ))
-        await applyAllocations(link.transaction_id, db);
+      await refreshReceiptAllocations([id], db);
       if (parsed.valid) {
         if (
           (
@@ -542,60 +545,11 @@ export async function replaceReceiptItems(
     );
   }
 }
-// Re-applies product rules to automatic receipt items, then reclassifies.
-export async function applyRulesToHistory() {
-  return transaction(async (db) => {
-    const rules = await query<Rule>(
-      "SELECT * FROM rules WHERE enabled AND field='product' ORDER BY priority",
-      [],
-      db,
-    );
-    const items = await query(
-      "SELECT i.*,r.merchant,r.retailer FROM receipt_items i JOIN receipts r ON r.id=i.receipt_id ORDER BY i.receipt_id,i.position",
-      [],
-      db,
-    );
-    let receiptId: string | undefined, previousCategory: string | undefined;
-    for (const item of items) {
-      if (item.receipt_id !== receiptId) {
-        receiptId = item.receipt_id;
-        previousCategory = undefined;
-      }
-      let category = item.category_id;
-      if (!item.manual) {
-        const rule = matchingRule(
-          rules,
-          item.merchant || "",
-          "",
-          item.description,
-        );
-        // Without a matching rule, restore the parser's category. Older rows
-        // without one keep their current category.
-        category =
-          rule?.category_id || item.parsed_category_id || item.category_id;
-        if (
-          !rule &&
-          item.retailer === "wolt" &&
-          /^Discount$/i.test(item.description) &&
-          item.amount < 0 &&
-          previousCategory
-        )
-          category = previousCategory;
-        if (category !== item.category_id)
-          await db.query(
-            "UPDATE receipt_items SET category_id=$2 WHERE id=$1",
-            [item.id, category],
-          );
-      }
-      if (item.amount > 0) previousCategory = category;
-    }
-    return reclassify(db);
-  });
-}
 // Records the unpaid part of a receipt as a cash payment. Recording again
 // tops up the receipt's existing cash payment rather than replacing it.
 export async function recordCashPayment(id: string, db: DB) {
   const startDate = await lockImportWindow(db);
+  await lockReceiptAllocations(db);
   const [receipt] = await query(
     "SELECT * FROM receipts WHERE id=$1 FOR UPDATE",
     [id],
@@ -633,7 +587,7 @@ export async function recordCashPayment(id: string, db: DB) {
     throw new AppError("This receipt is already fully linked.");
   const amount = paid.own + remaining;
   const [entry] = await query(
-    "INSERT INTO transactions(account_id,source_key,amount,currency,kind,booked_at,merchant) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(account_id,source_key) DO UPDATE SET amount=excluded.amount RETURNING id",
+    "INSERT INTO transactions(account_id,source_key,amount,currency,kind,booked_at,merchant) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(account_id,source_key) DO UPDATE SET amount=excluded.amount,kind=CASE WHEN transactions.manual THEN transactions.kind ELSE excluded.kind END RETURNING id,manual,amount",
     [
       account.id,
       sourceKey,
@@ -646,18 +600,50 @@ export async function recordCashPayment(id: string, db: DB) {
     db,
   );
   await linkReceipt(id, entry.id, amount, false, db);
+  if (entry.manual && paid.own) {
+    const existing = await query<{ category_id: string; amount: number }>(
+      "SELECT category_id,amount FROM allocations WHERE transaction_id=$1 ORDER BY category_id",
+      [entry.id],
+      db,
+    );
+    const shares = prorate(
+      existing.map((row) => row.amount),
+      -entry.amount,
+    );
+    await replaceAllocations(
+      entry.id,
+      existing.map((row, index) => ({
+        categoryId: row.category_id,
+        amount: shares[index],
+        source: "manual",
+      })),
+      -entry.amount,
+      db,
+    );
+  }
 }
 export async function unlinkReceipt(id: string, transactionId: string, db: DB) {
-  await db.query("SELECT id FROM receipts WHERE id=$1 FOR UPDATE", [id]);
-  await db.query(
-    "DELETE FROM receipt_payments WHERE receipt_id=$1 AND transaction_id=$2",
+  await lockReceiptAllocations(db);
+  const removed = await query(
+    "DELETE FROM receipt_payments WHERE receipt_id=$1 AND transaction_id=$2 RETURNING receipt_id",
     [id, transactionId],
+    db,
   );
-  await db.query(
-    "UPDATE receipts SET status=CASE WHEN EXISTS(SELECT 1 FROM receipt_payments WHERE receipt_id=$1) THEN 'matched' ELSE 'ready' END WHERE id=$1",
-    [id],
+  if (!removed.length) return;
+  // Removing receipt-created cash also removes any other links it acquired.
+  const otherLinks = await query<{ receipt_id: string }>(
+    `SELECT p.receipt_id FROM receipt_payments p JOIN transactions t ON t.id=p.transaction_id
+     JOIN accounts a ON a.id=t.account_id WHERE p.transaction_id=$1 AND a.source='cash' AND t.source_key=$2`,
+    [transactionId, `receipt:${id}`],
+    db,
   );
-  // A cash payment recorded for this receipt exists only for it.
   await removeReceiptCashPayments([id], db, transactionId);
+  const receiptIds = [id, ...otherLinks.map((link) => link.receipt_id)];
+  await db.query(
+    `UPDATE receipts r SET status='ready' WHERE r.id=ANY($1::uuid[]) AND r.status='matched'
+     AND NOT EXISTS(SELECT 1 FROM receipt_payments WHERE receipt_id=r.id)`,
+    [receiptIds],
+  );
   await applyAllocations(transactionId, db);
+  await refreshReceiptAllocations(receiptIds, db);
 }

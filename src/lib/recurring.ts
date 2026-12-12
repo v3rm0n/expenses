@@ -1,7 +1,12 @@
 import { normalize } from "./classification";
-import type { SpendingPlanBill } from "./spending-plan";
+import {
+  billCadenceMonths,
+  billDueDate,
+  type SpendingPlanBill,
+} from "./spending-plan";
 
-export type RecurringCadence = "monthly" | "quarterly" | "yearly";
+export const recurringCadences = ["monthly", "quarterly", "yearly"] as const;
+export type RecurringCadence = (typeof recurringCadences)[number];
 
 export type RecurringHistoryTransaction = {
   id: string;
@@ -52,7 +57,13 @@ export type MatchableTransaction = {
   kind: string;
   status: "BOOK" | "PDNG";
   date: string | null;
+  settledFromIds?: string[];
 };
+
+export type BillPayment = Pick<
+  MatchableTransaction,
+  "id" | "merchant" | "amount" | "date" | "status"
+>;
 
 export type BillMatchResult = {
   billId: string;
@@ -63,24 +74,24 @@ export type BillMatchResult = {
   matchedAmount: number | null;
   matchedDate: string | null;
   matchedMerchant: string | null;
+  review: "ambiguous" | "unlikely" | "unavailable" | null;
+  candidateIds: string[];
 };
 
 const CADENCE_WINDOWS: Array<{
   cadence: RecurringCadence;
   minDays: number;
   maxDays: number;
-  months: number;
   staleDays: number;
 }> = [
-  { cadence: "monthly", minDays: 25, maxDays: 35, months: 1, staleDays: 95 },
+  { cadence: "monthly", minDays: 25, maxDays: 35, staleDays: 95 },
   {
     cadence: "quarterly",
     minDays: 80,
     maxDays: 100,
-    months: 3,
     staleDays: 210,
   },
-  { cadence: "yearly", minDays: 350, maxDays: 380, months: 12, staleDays: 450 },
+  { cadence: "yearly", minDays: 350, maxDays: 380, staleDays: 450 },
 ];
 
 const MS_PER_DAY = 86_400_000;
@@ -213,14 +224,9 @@ export function detectRecurringCharges(
 
     const dueDays = sorted.map((tx) => Number(tx.bookedAt.slice(8, 10)));
     const expectedDueDay = Math.max(1, Math.min(31, medianInteger(dueDays)));
-    const nextExpectedDate = addMonthsClamped(
-      latest.bookedAt,
-      matchedWindow.months,
-    );
-    const monthlyCost =
-      matchedWindow.months === 1
-        ? typicalAmount
-        : Math.round(typicalAmount / matchedWindow.months);
+    const interval = billCadenceMonths[matchedWindow.cadence];
+    const nextExpectedDate = addMonthsClamped(latest.bookedAt, interval);
+    const monthlyCost = Math.round(typicalAmount / interval);
     const confidence =
       sorted.length >= 3 && intervalConsistency >= 0.75 ? "high" : "medium";
 
@@ -252,166 +258,213 @@ export function detectRecurringCharges(
   );
 }
 
-function transactionMatchesBill(
-  tx: MatchableTransaction,
-  bill: SpendingPlanBill,
-  fallbackExactNameMatch: boolean,
-): boolean {
-  const merchantNeedle = bill.matchMerchant
-    ? normalize(bill.matchMerchant)
-    : "";
-  const patternNeedle = bill.matchPattern ? normalize(bill.matchPattern) : "";
+type BillMatchOptions = {
+  currency: string;
+  month: string;
+  allowPending?: boolean;
+  fallbackExactNameMatch?: boolean;
+};
 
-  if (!merchantNeedle && !patternNeedle) {
-    if (!fallbackExactNameMatch) return false;
-    const nameNeedle = normalize(bill.name);
-    if (!nameNeedle) return false;
-    const group = normalize(tx.merchantGroup || tx.merchant);
-    const raw = normalize(tx.merchant);
-    return group === nameNeedle || raw === nameNeedle;
-  }
-
-  const group = normalize(tx.merchantGroup || tx.merchant);
-  const raw = normalize(tx.merchant);
-  const fullText = normalize(
-    `${tx.merchantGroup || ""} ${tx.merchant} ${tx.description}`,
+export function eligibleBillPayments(
+  transactions: MatchableTransaction[],
+  { currency, month, allowPending = true }: BillMatchOptions,
+) {
+  const superseded = new Set(
+    transactions.flatMap((tx) => tx.settledFromIds ?? []),
   );
+  return transactions.filter(
+    (tx) =>
+      !superseded.has(tx.id) &&
+      tx.currency === currency &&
+      tx.kind === "expense" &&
+      tx.amount < 0 &&
+      (tx.status === "BOOK"
+        ? tx.date?.startsWith(`${month}-`)
+        : allowPending && (!tx.date || tx.date.startsWith(`${month}-`))),
+  );
+}
 
-  if (merchantNeedle) {
-    const merchantMatches =
-      group === merchantNeedle ||
-      raw === merchantNeedle ||
-      group.includes(merchantNeedle) ||
-      raw.includes(merchantNeedle);
-    if (!merchantMatches) return false;
-  }
+type RankedPayment = {
+  tx: MatchableTransaction;
+  strong: boolean;
+  amountDifference: number;
+  dayDifference: number;
+};
 
-  if (patternNeedle && !fullText.includes(patternNeedle)) {
-    return false;
-  }
+function comparePayments(a: RankedPayment, b: RankedPayment) {
+  return (
+    Number(b.strong) - Number(a.strong) ||
+    Number(b.tx.status === "BOOK") - Number(a.tx.status === "BOOK") ||
+    a.amountDifference - b.amountDifference ||
+    a.dayDifference - b.dayDifference
+  );
+}
 
-  // Guard against wildly unrelated amounts (e.g. 0.01 verification charge matching a 500 EUR bill),
-  // while still accommodating variable utilities or explicit pattern rules.
-  if (!patternNeedle && bill.amount > 0) {
-    const actual = Math.abs(tx.amount);
-    const diff = Math.abs(actual - bill.amount);
-    if (
-      diff > 1000 &&
-      (actual < bill.amount * 0.25 || actual > bill.amount * 3.0)
-    ) {
-      return false;
-    }
-  }
-
-  return true;
+function paymentCandidates(
+  bill: SpendingPlanBill,
+  due: string,
+  payments: MatchableTransaction[],
+  fallbackExactNameMatch: boolean,
+): RankedPayment[] {
+  const merchant = normalize(bill.matchMerchant || "");
+  const pattern = normalize(bill.matchPattern || "");
+  const name = normalize(bill.name);
+  const manual = bill.status !== "unpaid";
+  const rejected = new Set(
+    bill.rejectedPaymentIds?.map((id) => id.toLowerCase()),
+  );
+  return payments
+    .flatMap((tx) => {
+      if (
+        rejected.has(tx.id.toLowerCase()) ||
+        tx.settledFromIds?.some((id) => rejected.has(id.toLowerCase()))
+      )
+        return [];
+      const group = normalize(tx.merchantGroup || tx.merchant);
+      const raw = normalize(tx.merchant);
+      const exact = Boolean(
+        merchant && (raw === merchant || group === merchant),
+      );
+      const merchantMatches =
+        !merchant || raw.includes(merchant) || group.includes(merchant);
+      const patternMatches =
+        !pattern ||
+        normalize(
+          `${tx.merchantGroup || ""} ${tx.merchant} ${tx.description}`,
+        ).includes(pattern);
+      const nameMatches = Boolean(name && (raw === name || group === name));
+      const rulesMatch =
+        merchant || pattern
+          ? merchantMatches && patternMatches
+          : fallbackExactNameMatch && nameMatches;
+      const amountDifference = Math.abs(Math.abs(tx.amount) - bill.amount);
+      const dayDifference = tx.date ? Math.abs(diffDays(due, tx.date)) : 8;
+      const nearAmount = amountDifference <= Math.max(100, bill.amount / 2);
+      if (manual) {
+        const plausible =
+          ((rulesMatch || nameMatches) && (nearAmount || pattern)) ||
+          (!merchant && !pattern && amountDifference === 0);
+        if (!plausible) return [];
+      } else if (!rulesMatch) {
+        return [];
+      }
+      // Substring rules may suggest a payment. Automatic matches also need
+      // exact merchant evidence or a description pattern, with a nearby amount and date.
+      const nearDate = dayDifference <= 7;
+      const strong = Boolean(
+        rulesMatch &&
+        nearAmount &&
+        ((pattern && nearDate) ||
+          ((exact || (!merchant && fallbackExactNameMatch && nameMatches)) &&
+            (nearDate || (!tx.date && amountDifference === 0)))),
+      );
+      return [{ tx, strong, amountDifference, dayDifference }];
+    })
+    .sort(comparePayments);
 }
 
 export function matchBillsToTransactions(
   bills: SpendingPlanBill[],
   transactions: MatchableTransaction[],
-  options: {
-    currency: string;
-    month: string;
-    allowPending?: boolean;
-    fallbackExactNameMatch?: boolean;
-  },
+  options: BillMatchOptions,
 ): BillMatchResult[] {
-  const allowPending = options.allowPending ?? true;
-  const fallbackExactNameMatch = options.fallbackExactNameMatch ?? false;
+  const payments = eligibleBillPayments(transactions, options);
+  const byId = new Map(payments.map((tx) => [tx.id.toLowerCase(), tx]));
+  for (const tx of payments)
+    for (const predecessor of tx.settledFromIds ?? [])
+      byId.set(predecessor.toLowerCase(), tx);
 
-  const eligibleTransactions = transactions.filter((tx) => {
-    if (tx.currency !== options.currency) return false;
-    if (tx.kind !== "expense" || tx.amount >= 0) return false;
-    if (tx.status === "BOOK") {
-      return Boolean(tx.date && tx.date.startsWith(`${options.month}-`));
-    }
-    if (tx.status === "PDNG") {
-      if (!allowPending) return false;
-      return tx.date === null || tx.date.startsWith(`${options.month}-`);
-    }
-    return false;
+  const entries = bills.map((bill) => {
+    const due = billDueDate(bill, options.month);
+    return {
+      bill,
+      due,
+      confirmed:
+        due && bill.paymentId
+          ? byId.get(bill.paymentId.toLowerCase())
+          : undefined,
+    };
   });
 
-  const usedTransactionIds = new Set<string>();
-  const results = new Map<string, BillMatchResult>();
+  // Count claims by canonical transaction so a pending ID and its booking
+  // cannot clear two separate obligations.
+  const claims = new Map<string, number>();
+  for (const { confirmed } of entries)
+    if (confirmed)
+      claims.set(confirmed.id, (claims.get(confirmed.id) ?? 0) + 1);
 
-  // Respect manually marked bills without touching or double-counting them.
-  for (const bill of bills) {
-    if (bill.status !== "unpaid") {
-      results.set(bill.id, {
-        billId: bill.id,
-        savedStatus: bill.status,
-        effectiveStatus: bill.status,
-        autoMatched: false,
-        transactionId: null,
-        matchedAmount: null,
-        matchedDate: null,
-        matchedMerchant: null,
-      });
-    }
+  const candidates = entries.map(({ bill, due }) =>
+    due
+      ? paymentCandidates(
+          bill,
+          due,
+          payments,
+          options.fallbackExactNameMatch ?? false,
+        )
+      : [],
+  );
+  const manualClaims = new Set<string>();
+  for (const [index, { bill }] of entries.entries()) {
+    if (bill.status === "unpaid" || bill.paymentId) continue;
+    for (const { tx } of candidates[index])
+      if (!claims.has(tx.id)) manualClaims.add(tx.id);
   }
 
-  // Match unpaid bills: prioritize more specific rules (with matchPattern) first.
-  const unpaidBills = bills
-    .filter((bill) => bill.status === "unpaid")
-    .sort(
-      (a, b) =>
-        Number(Boolean(b.matchPattern)) - Number(Boolean(a.matchPattern)) ||
-        Number(Boolean(b.matchMerchant)) - Number(Boolean(a.matchMerchant)),
+  const best = entries.map(({ bill }, index) => {
+    if (bill.status !== "unpaid" || bill.paymentId) return [];
+    const available = candidates[index].filter(
+      ({ tx }) => !claims.has(tx.id) && !manualClaims.has(tx.id),
     );
+    return available.filter(
+      (candidate) => comparePayments(candidate, available[0]) === 0,
+    );
+  });
+  const contenders = new Map<string, number>();
+  for (const group of best)
+    for (const { tx } of group)
+      contenders.set(tx.id, (contenders.get(tx.id) ?? 0) + 1);
 
-  for (const bill of unpaidBills) {
-    const candidates = eligibleTransactions
-      .filter(
-        (tx) =>
-          !usedTransactionIds.has(tx.id) &&
-          transactionMatchesBill(tx, bill, fallbackExactNameMatch),
-      )
-      .sort((a, b) => {
-        // Prefer booked over pending
-        const statusOrder =
-          Number(b.status === "BOOK") - Number(a.status === "BOOK");
-        if (statusOrder !== 0) return statusOrder;
-        // Prefer closest amount to planned bill amount
-        const amountDiff =
-          Math.abs(Math.abs(a.amount) - bill.amount) -
-          Math.abs(Math.abs(b.amount) - bill.amount);
-        if (amountDiff !== 0) return amountDiff;
-        // Tie-break by closest day of month to dueDay
-        const dayA = a.date ? Number(a.date.slice(8, 10)) : bill.dueDay;
-        const dayB = b.date ? Number(b.date.slice(8, 10)) : bill.dueDay;
-        const dayDiff =
-          Math.abs(dayA - bill.dueDay) - Math.abs(dayB - bill.dueDay);
-        if (dayDiff !== 0) return dayDiff;
-        return a.id.localeCompare(b.id);
-      });
-
-    const match = candidates[0];
-    if (match) {
-      usedTransactionIds.add(match.id);
-      results.set(bill.id, {
-        billId: bill.id,
-        savedStatus: "unpaid",
-        effectiveStatus: match.status === "BOOK" ? "paid" : "pending",
-        autoMatched: true,
-        transactionId: match.id,
-        matchedAmount: Math.abs(match.amount),
-        matchedDate: match.date,
-        matchedMerchant: match.merchantGroup || match.merchant,
-      });
-    } else {
-      results.set(bill.id, {
-        billId: bill.id,
-        savedStatus: "unpaid",
-        effectiveStatus: "unpaid",
-        autoMatched: false,
-        transactionId: null,
-        matchedAmount: null,
-        matchedDate: null,
-        matchedMerchant: null,
-      });
-    }
-  }
-
-  return bills.map((bill) => results.get(bill.id)!);
+  return entries.map(({ bill, due, confirmed }, index) => {
+    const [top] = best[index];
+    const uniqueTop =
+      top && best[index].length === 1 && contenders.get(top.tx.id) === 1;
+    const automatic = Boolean(top?.strong && uniqueTop);
+    const match =
+      confirmed && claims.get(confirmed.id) === 1
+        ? confirmed
+        : automatic
+          ? top.tx
+          : undefined;
+    // Keep payments that need a manual decision visible, including those
+    // possibly explained by an unlinked manual status.
+    const options = candidates[index].filter(({ tx }) => !claims.has(tx.id));
+    const review =
+      !due || match
+        ? null
+        : bill.paymentId
+          ? "unavailable"
+          : bill.status !== "unpaid" || !options.length
+            ? null
+            : uniqueTop
+              ? "unlikely"
+              : "ambiguous";
+    return {
+      billId: bill.id,
+      savedStatus: bill.status,
+      effectiveStatus: match
+        ? match.status === "BOOK"
+          ? "paid"
+          : "pending"
+        : bill.paymentId
+          ? "unpaid"
+          : bill.status,
+      autoMatched: automatic,
+      transactionId: match?.id ?? null,
+      matchedAmount: match ? Math.abs(match.amount) : null,
+      matchedDate: match?.date ?? null,
+      matchedMerchant: match ? match.merchantGroup || match.merchant : null,
+      review,
+      candidateIds: options.map(({ tx }) => tx.id),
+    };
+  });
 }

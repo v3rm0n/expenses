@@ -4,12 +4,13 @@ import { normalize } from "../src/lib/classification";
 import { parseWoltReceipt, woltChargeCategory } from "../src/lib/wolt-receipt";
 import { config } from "../src/server/config";
 import { pool, query, transaction } from "../src/server/db";
-import { applyAllocations } from "../src/server/ledger";
+import { applyAllocations, lockReceiptAllocations } from "../src/server/ledger";
 
 // Preview by default; --apply saves corrections and refreshes linked accounting.
 const apply = process.argv.includes("--apply");
 try {
   await transaction(async (db) => {
+    if (apply) await lockReceiptAllocations(db);
     const receipts = await query(
       `SELECT r.* FROM receipts r WHERE retailer='wolt' AND EXISTS (
         SELECT 1 FROM receipt_items i WHERE i.receipt_id=r.id

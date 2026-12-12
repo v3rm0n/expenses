@@ -1,6 +1,17 @@
 import dotenv from "dotenv";
 import path from "node:path";
+import { DEFAULT_TIME_ZONE } from "../lib/dates";
 dotenv.config({ path: ".env.local", quiet: true });
+function appTimeZone(value: string) {
+  try {
+    if (!/^[a-z]/i.test(value)) throw new RangeError();
+    new Intl.DateTimeFormat("sv-SE", { timeZone: value });
+    return value;
+  } catch {
+    throw new Error("APP_TIMEZONE must be a valid IANA time zone name.");
+  }
+}
+
 export const config = {
   port: Number(process.env.PORT || 4317),
   host: process.env.HOST || "127.0.0.1",
@@ -8,7 +19,7 @@ export const config = {
   accessUrl:
     process.env.ACCESS_URL || `http://127.0.0.1:${process.env.PORT || 4317}`,
   trustProxy: process.env.TRUST_PROXY === "true",
-  timeZone: process.env.APP_TIMEZONE || "Europe/Tallinn",
+  timeZone: appTimeZone(process.env.APP_TIMEZONE || DEFAULT_TIME_ZONE),
   databaseUrl: process.env.DATABASE_URL || "",
   encryptionKey: process.env.ENCRYPTION_KEY || "",
   setupToken: process.env.OWNER_SETUP_TOKEN || "",
@@ -61,11 +72,6 @@ export function assertConfig() {
     throw new Error(
       "EXPENSES_MCP_WRITE_TOKEN must be a separate random secret of 64 lowercase hexadecimal characters.",
     );
-  try {
-    new Intl.DateTimeFormat("sv-SE", { timeZone: config.timeZone });
-  } catch {
-    throw new Error("APP_TIMEZONE must be a valid IANA time zone name.");
-  }
 }
 export function validMcpToken() {
   return validMcpSecret(config.mcpToken);

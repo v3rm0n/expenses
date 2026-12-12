@@ -14,6 +14,14 @@ export function updateQuery(
   }
   window.history.replaceState(null, "", `${url.pathname}${url.search}`);
 }
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    public readonly status: number,
+  ) {
+    super(message);
+  }
+}
 export async function api<T = unknown>(
   path: string,
   body?: unknown,
@@ -45,16 +53,21 @@ export async function api<T = unknown>(
   if (!response.ok) {
     if (response.status === 401 && !path.startsWith("auth/"))
       window.dispatchEvent(new Event("expenses:unauthorized"));
-    throw new Error(
+    throw new ApiError(
       (typeof data?.error === "string" && data.error) ||
         "Something went wrong. Please retry.",
+      response.status,
     );
   }
   if (data === null) throw new Error("Unexpected response from the server.");
   return data as T;
 }
 export function useData<T>(path: string | null, revision = 0, poll = 0) {
-  const [data, setData] = useState<T>(),
+  const [result, setResult] = useState<{
+      data: T;
+      path: string;
+      revision: number;
+    }>(),
     [error, setError] = useState<string | null>(null),
     [loading, setLoading] = useState(true);
   const previous = useRef(path);
@@ -65,7 +78,7 @@ export function useData<T>(path: string | null, revision = 0, poll = 0) {
     }
     let cancelled = false;
     if (previous.current !== path) {
-      setData(undefined);
+      setResult(undefined);
       previous.current = path;
     }
     const load = async () => {
@@ -73,7 +86,7 @@ export function useData<T>(path: string | null, revision = 0, poll = 0) {
       try {
         const value = await api<T>(path);
         if (!cancelled) {
-          setData(value);
+          setResult({ data: value, path, revision });
           setError(null);
         }
       } catch (e) {
@@ -92,7 +105,12 @@ export function useData<T>(path: string | null, revision = 0, poll = 0) {
       if (timer) clearInterval(timer);
     };
   }, [path, revision, poll]);
-  return { data, error, loading };
+  return {
+    data: result?.data,
+    current: result?.path === path && result.revision === revision,
+    error,
+    loading,
+  };
 }
 export function Loading() {
   return (
@@ -189,6 +207,10 @@ export type Account = {
   ignored: boolean;
   source: string;
   bank_name?: string;
+  linked?: boolean;
+  connection_status?: string | null;
+  balance_refreshed_at?: string | null;
+  balance_error?: string | null;
   currency: string | null;
   iban: string | null;
   history_from: string | null;
@@ -217,7 +239,24 @@ export type Entry = {
   manual: boolean;
   note: string;
   receipt_count?: number;
+  payment_direction_conflict?: boolean;
+  bank_revision_conflict?: {
+    message: string;
+    amount: number;
+    currency: string;
+  } | null;
   receipt_not_required: boolean;
+  receipt_completeness?:
+    | "not_applicable"
+    | "pending"
+    | "exempt"
+    | "missing"
+    | "partial"
+    | "invalid"
+    | "complete";
+  receipt_review_required?: boolean;
+  income_review_group_size?: number;
+  identifiable_income_sender?: boolean;
   forecast_excluded: boolean;
   allocations: Array<{
     category_id: string;
@@ -298,6 +337,7 @@ export type AppState = {
   review: { transactions: number; receipts: number; emails: number };
   alerts: OperationalAlert[];
   appUrl: string;
+  timeZone: string;
 };
 export type AppContext = {
   showPercentages?: boolean;

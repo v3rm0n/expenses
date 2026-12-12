@@ -1,4 +1,6 @@
 import { query, type DB, pool } from "./db";
+import { dateInTimeZone } from "../lib/dates";
+import { config } from "./config";
 import { validDate, parseMoney } from "../lib/money";
 import { AppError } from "./errors";
 import {
@@ -7,7 +9,13 @@ import {
 } from "./transaction-review";
 import { transactionVisible, journalVisible } from "./account-visibility";
 import {
+  receiptCompletenessSql,
+  receiptOutstandingSql,
+} from "./receipt-completeness";
+import {
   earnSpendSummary,
+  monthlyCoverage,
+  completeCoverage,
   type Contributions,
   type MonthlyCategoryBudget,
   type MonthlyTotals,
@@ -35,7 +43,17 @@ export function periodWindow(month: string, months: number) {
   start.setUTCMonth(start.getUTCMonth() - (months - 1));
   return { from: start.toISOString().slice(0, 10), to };
 }
-export async function overview(month: string, currency: string, months = 1) {
+// Booked and value dates are already calendar dates. Only the fallback is an instant.
+export const pendingTransactionDate =
+  "coalesce(t.booked_at,t.value_at,(t.created_at AT TIME ZONE $3::text)::date)";
+
+export async function overview(
+  month: string,
+  currency: string,
+  months = 1,
+  now = new Date(),
+) {
+  const today = dateInTimeZone(config.timeZone, now);
   const { from, to } = periodWindow(month, months);
   const [totals] = await query<{
     transactions: number;
@@ -43,19 +61,36 @@ export async function overview(month: string, currency: string, months = 1) {
     refunds: number;
     income: number;
     expense_count: number;
-    receipt_count: number;
-    receipt_required_count: number;
-    receipt_excluded_count: number;
   }>(
     `SELECT count(*)::int AS transactions,
     coalesce(sum(-amount) FILTER(WHERE kind='expense'),0)::bigint AS gross_spending,
     coalesce(sum(amount) FILTER(WHERE kind='refund'),0)::bigint AS refunds,
     coalesce(sum(amount) FILTER(WHERE kind='income'),0)::bigint AS income,
-    count(*) FILTER(WHERE kind IN ('expense','refund'))::int AS expense_count,
-    count(*) FILTER(WHERE kind IN ('expense','refund') AND NOT receipt_not_required)::int AS receipt_required_count,
-    count(*) FILTER(WHERE kind IN ('expense','refund') AND receipt_not_required)::int AS receipt_excluded_count,
-    count(*) FILTER(WHERE kind IN ('expense','refund') AND NOT receipt_not_required AND EXISTS(SELECT 1 FROM receipt_payments p WHERE p.transaction_id=t.id))::int AS receipt_count
+    count(*) FILTER(WHERE kind IN ('expense','refund'))::int AS expense_count
     FROM ledger_transactions t WHERE status='BOOK' AND currency=$1 AND booked_at >= $2 AND booked_at < $3`,
+    [currency, from, to],
+  );
+  const [coverage] = await query<{
+    receipt_count: number;
+    receipt_required_count: number;
+    receipt_partial_count: number;
+    receipt_invalid_count: number;
+    receipt_excluded_count: number;
+    receipt_pending_count: number;
+  }>(
+    `SELECT count(*) FILTER(WHERE completeness='complete')::int AS receipt_count,
+      count(*) FILTER(WHERE completeness IN ('complete','missing','partial','invalid'))::int AS receipt_required_count,
+      count(*) FILTER(WHERE completeness='partial')::int AS receipt_partial_count,
+      count(*) FILTER(WHERE completeness='invalid')::int AS receipt_invalid_count,
+      count(*) FILTER(WHERE completeness='exempt')::int AS receipt_excluded_count,
+      count(*) FILTER(WHERE completeness='pending')::int AS receipt_pending_count
+    FROM (
+      SELECT ${receiptCompletenessSql} AS completeness FROM transactions t
+      WHERE t.status IN ('BOOK','PDNG') AND t.kind IN ('expense','refund')
+        AND t.currency=$1 AND ${transactionVisible}
+        AND coalesce(t.booked_at,t.value_at,t.created_at::date)>=$2
+        AND coalesce(t.booked_at,t.value_at,t.created_at::date)<$3
+    ) payments`,
     [currency, from, to],
   );
   const { investment, pension } = await contributionTotals(currency, from, to);
@@ -87,8 +122,8 @@ export async function overview(month: string, currency: string, months = 1) {
     }),
   );
   const [pending] = await query(
-    `SELECT count(*)::int AS count,coalesce(sum(-amount) FILTER(WHERE amount<0),0)::bigint AS amount FROM transactions t WHERE status='PDNG' AND currency=$1 AND ${transactionVisible} AND coalesce(t.booked_at,t.value_at,t.created_at::date) >= current_date - 30`,
-    [currency],
+    `SELECT count(*)::int AS count,coalesce(sum(-amount) FILTER(WHERE amount<0),0)::bigint AS amount FROM transactions t WHERE status='PDNG' AND currency=$1 AND ${transactionVisible} AND ${pendingTransactionDate} >= $2::date - 30`,
+    [currency, today, config.timeZone],
   );
   const [cash] = await query(
     `SELECT coalesce(sum(p.amount),0)::bigint AS amount FROM journal_postings p
@@ -101,6 +136,7 @@ export async function overview(month: string, currency: string, months = 1) {
     from,
     to,
     ...totals,
+    ...coverage,
     spending: totals.gross_spending - totals.refunds,
     net_cash_flow:
       totals.income -
@@ -173,14 +209,16 @@ export async function spendingAnalysis(
   const priorMonth = priorMonthDate.toISOString().slice(0, 7);
   const priorWindow = periodWindow(priorMonth, periodMonths);
   const budgetPrefix = `spending-plan:${currency}:`;
+  const today = dateInTimeZone(config.timeZone);
   const [
     months,
     categories,
-    merchants,
+    merchantRows,
     contributions,
     priorMonths,
     priorCategories,
     budgetRows,
+    history,
   ] = await Promise.all([
     monthlyTrend(month, currency, periodMonths),
     query<SpendingAnalysis["categories"][number]>(
@@ -190,11 +228,18 @@ export async function spendingAnalysis(
       GROUP BY month,c.id ORDER BY month,c.name`,
       [currency, from, to],
     ),
-    query<SpendingAnalysis["merchants"][number]>(
+    query<
+      Omit<SpendingAnalysis["merchants"][number], "category_id"> & {
+        category_id: string | null;
+      }
+    >(
       `SELECT to_char(t.booked_at,'YYYY-MM') AS month,a.category_id,merchant_name(t.merchant) AS merchant,sum(a.amount)::bigint AS amount,count(distinct t.id)::int AS count
       FROM ledger_allocations a JOIN ledger_transactions t ON t.id=a.transaction_id
       WHERE t.status='BOOK' AND t.kind IN ('expense','refund') AND t.currency=$1 AND t.booked_at >= $2 AND t.booked_at < $3
-      GROUP BY month,a.category_id,merchant_name(t.merchant) ORDER BY month,merchant,a.category_id`,
+      GROUP BY GROUPING SETS (
+        (to_char(t.booked_at,'YYYY-MM'),merchant_name(t.merchant)),
+        (to_char(t.booked_at,'YYYY-MM'),merchant_name(t.merchant),a.category_id)
+      ) ORDER BY month,merchant,a.category_id`,
       [currency, from, to],
     ),
     contributionTotals(currency, from, to),
@@ -221,7 +266,32 @@ export async function spendingAnalysis(
         `${budgetPrefix}${month}`,
       ],
     ),
+    // Use imported bounds where available and observed bounds for other accounts.
+    query<{ from: string; to: string }>(
+      `WITH activity AS (
+        SELECT account_id,min(booked_at) AS first_day,max(booked_at) AS last_day
+        FROM ledger_transactions WHERE status='BOOK' AND currency=$1
+        GROUP BY account_id
+      )
+      SELECT coalesce(a.history_from,activity.first_day)::text AS "from",
+        coalesce(a.history_to,activity.last_day)::text AS "to"
+      FROM accounts a LEFT JOIN activity ON activity.account_id=a.id
+      WHERE NOT a.ignored AND (a.currency=$1 OR activity.account_id IS NOT NULL)
+        AND coalesce(a.history_from,activity.first_day) IS NOT NULL
+        AND coalesce(a.history_to,activity.last_day) IS NOT NULL`,
+      [currency],
+    ),
   ]);
+  const coverage = monthlyCoverage(
+    months.map((point) => point.month),
+    history,
+    today,
+  );
+  const priorCoverage = monthlyCoverage(
+    priorMonths.map((point) => point.month),
+    history,
+    today,
+  );
   const priorSummary = earnSpendSummary(priorMonths);
   const priorCategoryTotals = new Map<string, number>();
   for (const row of priorCategories) {
@@ -237,6 +307,8 @@ export async function spendingAnalysis(
     income: priorSummary.income,
     netCashFlow: priorSummary.afterContributions,
     activeMonths: priorSummary.activeMonths,
+    coverage: priorCoverage,
+    comparable: completeCoverage(coverage) && completeCoverage(priorCoverage),
     categories: [...priorCategoryTotals].map(([id, amount]) => ({
       id,
       amount,
@@ -271,13 +343,31 @@ export async function spendingAnalysis(
     from,
     to,
     months,
+    coverage,
     categories,
-    merchants,
+    merchants: merchantRows.flatMap((row) =>
+      row.category_id === null
+        ? []
+        : [{ ...row, category_id: row.category_id }],
+    ),
+    merchantTotals: merchantRows.flatMap(({ category_id, ...row }) =>
+      category_id === null ? [row] : [],
+    ),
     ...contributions,
     previousYear,
     budgets,
   };
 }
+
+// Use the journal's shares for booked spending, including its uncategorized
+// remainder. Pending payments and other kinds keep their stored classifications.
+export const reportAllocations = `(
+  SELECT category_id,amount,source FROM ledger_allocations
+  WHERE transaction_id=t.id AND t.status='BOOK' AND t.kind IN ('expense','refund')
+  UNION ALL
+  SELECT category_id,amount,source FROM allocations
+  WHERE transaction_id=t.id AND (t.status<>'BOOK' OR t.kind NOT IN ('expense','refund'))
+)`;
 
 export function transactionFilters(
   params: URLSearchParams,
@@ -301,10 +391,14 @@ export function transactionFilters(
   if (params.get("account")) add("t.account_id::text=?", params.get("account"));
   if (params.get("category"))
     add(
-      "EXISTS(SELECT 1 FROM allocations ca WHERE ca.transaction_id=t.id AND ca.category_id=?)",
+      `EXISTS(SELECT 1 FROM ${reportAllocations} ca WHERE ca.category_id=?)`,
       params.get("category"),
     );
-  if (params.get("kind")) add("t.kind=?", params.get("kind"));
+  if (params.get("kind") === "spending")
+    conditions.push("t.kind IN ('expense','refund')");
+  else if (params.get("kind")) add("t.kind=?", params.get("kind"));
+  if (params.has("merchantGroup"))
+    add("merchant_name(t.merchant)=?", params.get("merchantGroup"));
   if (params.get("status")) add("t.status=?", params.get("status"));
   if (params.get("search"))
     add(
@@ -322,13 +416,9 @@ export function transactionFilters(
       parseMoney(params.get("maximum")!, params.get("currency") || "EUR"),
     );
   if (params.get("receipt") === "missing")
-    conditions.push(
-      "NOT EXISTS(SELECT 1 FROM receipt_payments rp WHERE rp.transaction_id=t.id) AND t.kind IN ('expense','refund') AND NOT t.receipt_not_required",
-    );
+    conditions.push(receiptOutstandingSql);
   if (params.get("receipt") === "not_required")
-    conditions.push(
-      "t.receipt_not_required AND t.kind IN ('expense','refund')",
-    );
+    conditions.push(`${receiptCompletenessSql}='exempt'`);
   if (params.get("receipt") === "linked")
     conditions.push(
       "EXISTS(SELECT 1 FROM receipt_payments rp WHERE rp.transaction_id=t.id)",
@@ -337,10 +427,17 @@ export function transactionFilters(
     conditions.push(transactionNeedsReviewSql(requireReceipts));
   return { where: conditions.join(" AND "), values };
 }
-export async function transactionList(params: URLSearchParams, db: DB = pool) {
+export async function transactionReportFilters(
+  params: URLSearchParams,
+  db: DB = pool,
+) {
   const requireReceipts =
     params.get("review") === "true" ? await receiptReviewRequired(db) : true;
-  const { where, values } = transactionFilters(params, requireReceipts);
+  return transactionFilters(params, requireReceipts);
+}
+
+export async function transactionList(params: URLSearchParams, db: DB = pool) {
+  const { where, values } = await transactionReportFilters(params, db);
   // Totals cover booked payments only, matching Overview. With a category
   // filter, the category's share of split payments is totalled separately.
   const category = params.get("category");
@@ -349,7 +446,7 @@ export async function transactionList(params: URLSearchParams, db: DB = pool) {
       coalesce(sum(t.amount) FILTER (WHERE t.status='BOOK'),0)::bigint AS booked_total,
       ${
         category
-          ? `coalesce(sum((SELECT sum(ca.amount) FROM allocations ca WHERE ca.transaction_id=t.id AND ca.category_id=$${values.length + 1})) FILTER (WHERE t.status='BOOK'),0)::bigint`
+          ? `coalesce(sum((SELECT sum(ca.amount) FROM ${reportAllocations} ca WHERE ca.category_id=$${values.length + 1})) FILTER (WHERE t.status='BOOK'),0)::bigint`
           : "NULL::bigint"
       } AS category_total
     FROM transactions t WHERE ${where}`,
@@ -360,7 +457,7 @@ export async function transactionList(params: URLSearchParams, db: DB = pool) {
     page = Math.max(1, Number(params.get("page")) || 1);
   const rows = await query(
     `SELECT t.id,t.account_id,t.amount,t.currency,t.kind,t.status,t.booked_at,t.merchant,merchant_name(t.merchant) AS merchant_group,t.description,t.manual,t.note,t.receipt_not_required,COALESCE(NULLIF(a.nickname,''),a.name) AS account_name,a.source,
-    coalesce((SELECT jsonb_agg(jsonb_build_object('category_id',al.category_id,'name',c.name,'color',c.color,'amount',al.amount,'source',al.source)) FROM allocations al JOIN categories c ON c.id=al.category_id WHERE al.transaction_id=t.id),'[]') AS allocations,
+    coalesce((SELECT jsonb_agg(jsonb_build_object('category_id',al.category_id,'name',c.name,'color',c.color,'amount',al.amount,'source',al.source)) FROM ${reportAllocations} al JOIN categories c ON c.id=al.category_id),'[]') AS allocations,
     (SELECT count(*)::int FROM receipt_payments p WHERE p.transaction_id=t.id) AS receipt_count FROM transactions t JOIN accounts a ON a.id=t.account_id
     WHERE ${where} ORDER BY t.booked_at DESC,t.created_at DESC,t.id DESC LIMIT $${values.length + 1} OFFSET $${values.length + 2}`,
     [...values, limit, (page - 1) * limit],
@@ -375,6 +472,36 @@ export async function transactionList(params: URLSearchParams, db: DB = pool) {
     categoryTotal: count.category_total,
   };
 }
+// The product report and item CSV both filter individual item rows.
+export function receiptItemFilters(
+  params: URLSearchParams,
+  window?: { from: string; to: string } | null,
+) {
+  const conditions = ["r.status<>'duplicate'"];
+  const values: unknown[] = [];
+  const add = (condition: string, value: string) => {
+    values.push(value);
+    conditions.push(condition.replace(/\?/g, `$${values.length}`));
+  };
+  if (params.get("currency")) add("r.currency=?", params.get("currency")!);
+  if (window) {
+    add("r.purchased_at>=?", window.from);
+    add("r.purchased_at<?", window.to);
+  }
+  if (params.get("from"))
+    add("r.purchased_at>=?", validDate(params.get("from")!));
+  if (params.get("to")) add("r.purchased_at<=?", validDate(params.get("to")!));
+  if (params.get("category")) add("ri.category_id=?", params.get("category")!);
+  if (params.get("retailer")) add("r.retailer=?", params.get("retailer")!);
+  const search = params.get("search")?.trim();
+  if (search)
+    add(
+      "(ri.description ILIKE ? OR coalesce(r.merchant,'') ILIKE ?)",
+      `%${search.slice(0, 200)}%`,
+    );
+  return { where: conditions.join(" AND "), values };
+}
+
 const receiptColumns = `SELECT r.*,coalesce((SELECT sum(p.amount)::bigint FROM receipt_payments p WHERE p.receipt_id=r.id),0) AS linked_amount,
     (SELECT count(*)::int FROM receipt_items ri WHERE ri.receipt_id=r.id) AS item_count FROM receipts r`;
 const RECEIPT_STATUSES = new Set([
@@ -421,6 +548,17 @@ export async function receiptList(review = false) {
     `${receiptColumns} WHERE ${where} ORDER BY r.created_at DESC,r.id DESC`,
     values,
   );
+}
+export async function nextReviewReceiptId(id: string) {
+  const { where } = receiptFilters(new URLSearchParams({ review: "true" }));
+  // The current receipt still defines the position when it no longer needs review.
+  const [next] = await query<{ id: string }>(
+    `SELECT r.id FROM receipts r WHERE ${where}
+     AND (r.created_at,r.id)<(SELECT created_at,id FROM receipts WHERE id=$1)
+     ORDER BY r.created_at DESC,r.id DESC LIMIT 1`,
+    [id],
+  );
+  return next?.id ?? null;
 }
 export async function receiptPage(params: URLSearchParams) {
   const { where, values } = receiptFilters(params);
@@ -501,7 +639,7 @@ export async function receiptDetail(
           `SELECT t.id,t.merchant,t.description,t.status,t.booked_at,t.amount,t.currency,COALESCE(NULLIF(a.nickname,''),a.name) AS account_name,
     abs(t.amount)-coalesce((SELECT sum(p.amount)::bigint FROM receipt_payments p WHERE p.transaction_id=t.id),0) AS available_amount
     FROM transactions t JOIN accounts a ON a.id=t.account_id WHERE NOT a.ignored AND t.status IN ('BOOK','PDNG') AND t.currency=$1 AND t.kind=$2
-    AND coalesce(t.booked_at,t.value_at,t.created_at::date) BETWEEN $3::date-1 AND $3::date+7 AND NOT EXISTS(SELECT 1 FROM receipt_payments p WHERE p.receipt_id=$4 AND p.transaction_id=t.id)
+    AND coalesce(t.booked_at,t.value_at,(t.created_at AT TIME ZONE $7::text)::date) BETWEEN $3::date-1 AND $3::date+7 AND NOT EXISTS(SELECT 1 FROM receipt_payments p WHERE p.receipt_id=$4 AND p.transaction_id=t.id)
     AND abs(t.amount)>coalesce((SELECT sum(p.amount)::bigint FROM receipt_payments p WHERE p.transaction_id=t.id),0)
     ORDER BY CASE WHEN t.id=$6::uuid THEN 0 ELSE 1 END,abs(abs(t.amount)-abs($5::bigint)),CASE WHEN t.status='BOOK' THEN 0 ELSE 1 END,t.booked_at,t.id LIMIT 30`,
           [
@@ -511,6 +649,7 @@ export async function receiptDetail(
             id,
             receipt.total,
             preferredTransactionId,
+            config.timeZone,
           ],
         )
       : [];
@@ -528,7 +667,7 @@ export async function applicationState() {
     "SELECT * FROM categories ORDER BY CASE WHEN id='uncategorized' THEN 1 ELSE 0 END,name",
   );
   const accounts = await query(
-    "SELECT a.*,b.bank_name,b.country FROM accounts a LEFT JOIN bank_connections b ON b.id=a.connection_id ORDER BY a.source,a.name,a.currency",
+    "SELECT a.*,a.provider_uid IS NOT NULL AS linked,b.bank_name,b.country,b.status AS connection_status FROM accounts a LEFT JOIN bank_connections b ON b.id=a.connection_id ORDER BY a.source,a.name,a.currency",
   );
   const currencies = await query(
     "SELECT DISTINCT currency FROM (SELECT currency FROM transactions UNION SELECT currency FROM accounts UNION SELECT currency FROM ledger_accounts UNION SELECT currency FROM receipts UNION SELECT 'EUR') x WHERE currency IS NOT NULL ORDER BY currency",
@@ -537,7 +676,7 @@ export async function applicationState() {
   const [review] = await query(`SELECT
     (SELECT count(*)::int FROM transactions t WHERE ${reviewSql}) AS transactions,
     (SELECT count(*)::int FROM receipts r WHERE status IN ('review','ready') OR status='matched' AND coalesce((SELECT sum(p.amount) FROM receipt_payments p WHERE p.receipt_id=r.id),0)<abs(r.total)) AS receipts,
-    (SELECT count(*)::int FROM inbound_emails WHERE status IN ('review','error')) AS emails`);
+    (SELECT count(*)::int FROM inbound_emails WHERE status IN ('review','error') AND resolved_at IS NULL) AS emails`);
   const alerts = await getActiveAlerts();
   return {
     owner: owner.name,
@@ -547,9 +686,9 @@ export async function applicationState() {
     review,
     alerts,
     appUrl: configUrl(),
+    timeZone: config.timeZone,
   };
 }
-import { config } from "./config";
 import { getActiveAlerts } from "./alerts";
 function configUrl() {
   return config.appUrl;

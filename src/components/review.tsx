@@ -15,6 +15,7 @@ import {
   shortDate,
   type AppContext,
 } from "./ui";
+import { monthInTimeZone } from "../lib/dates";
 import { TransactionDetailView, ImportReviewView } from "./records";
 
 type Queue = { ids: string[] };
@@ -25,15 +26,8 @@ function monthDates(month: string) {
     to: new Date(Date.UTC(year, number, 0)).toISOString().slice(0, 10),
   };
 }
-function quickPeriods(now = new Date()) {
-  const [year, month] = new Intl.DateTimeFormat("sv-SE", {
-    timeZone: "Europe/Tallinn",
-    year: "numeric",
-    month: "2-digit",
-  })
-    .format(now)
-    .split("-")
-    .map(Number);
+function quickPeriods(timeZone: string) {
+  const [year, month] = monthInTimeZone(timeZone).split("-").map(Number);
   const shiftedMonth = (offset: number) =>
     monthDates(
       new Date(Date.UTC(year, month - 1 + offset, 1)).toISOString().slice(0, 7),
@@ -199,7 +193,7 @@ export function ReviewView({ context: ctx }: { context: AppContext }) {
             <section className="panel">
               <SectionTitle
                 title="Review transactions"
-                description="Choose a period and go through payments that still need a category or a receipt. Payments marked receipt not required are included only if their category still needs attention."
+                description="Review categories, outstanding required receipts, and incoming payments. Confirm income from a sender you recognize, or correct the payment type for a transfer or refund."
               />
               <form className="padded-form" onSubmit={start}>
                 <div
@@ -207,7 +201,7 @@ export function ReviewView({ context: ctx }: { context: AppContext }) {
                   role="group"
                   aria-label="Quick periods"
                 >
-                  {quickPeriods().map((preset) => {
+                  {quickPeriods(ctx.state.timeZone).map((preset) => {
                     const selected = from === preset.from && to === preset.to;
                     return (
                       <button
@@ -312,8 +306,8 @@ export function ReviewView({ context: ctx }: { context: AppContext }) {
                       }
                       text={
                         queue.data?.ids.length
-                          ? `${queue.data.ids.length} payments still need a category or receipt. Skipped payments remain available for another pass.`
-                          : "Every payment in this period has a category and either a linked receipt or a receipt exemption."
+                          ? `${queue.data.ids.length} payments still need attention. Skipped payments remain available for another pass.`
+                          : "No payments in this period still need attention."
                       }
                     >
                       {Boolean(queue.data?.ids.length) && (

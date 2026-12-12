@@ -7,14 +7,23 @@ import {
   importStartDate,
   saveImportStartDate,
   requireImportDate,
+  lockImportWindow,
 } from "./import-window";
 import { NextRequest, NextResponse } from "next/server";
 import { readFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
+import { monthInTimeZone } from "../lib/dates";
 import { config } from "./config";
 import { setReceiptRequirements } from "./receipt-requirements";
+import { receiptCompletenessSql } from "./receipt-completeness";
 import {
+  confirmIncome,
+  identifiableIncomeSenderSql,
+  incomeReviewGroupSizeSql,
+} from "./income-review";
+import {
+  paymentDirectionConflict,
   receiptReviewRequired,
   saveReceiptReviewRequired,
   transactionReviewQueue,
@@ -63,11 +72,12 @@ import {
   spendingAnalysis,
   receiptDetail,
   receiptList,
+  nextReviewReceiptId,
   receiptPage,
-  transactionFilters,
   transactionList,
   dateWindow,
 } from "./reporting";
+import { exportCsv } from "./csv-export";
 import { productAnalytics } from "./product-analytics";
 import {
   availableBanks,
@@ -80,21 +90,34 @@ import {
   MAX_FILE_SIZE,
   deleteReceipt,
   replaceReceiptItems,
-  applyRulesToHistory,
   recordCashPayment,
   unlinkReceipt,
   storageFile,
   storeReceipt,
 } from "./receipts";
-import { MAX_EMAIL_SIZE, receiveEmail, readEmailMessage } from "./email";
+import {
+  MAX_EMAIL_SIZE,
+  emailReviewPage,
+  readEmailMessage,
+  receiveEmail,
+  retryEmail,
+  setEmailResolved,
+} from "./email";
+import {
+  applyRulesToHistory,
+  applySimilarRuleDeletion,
+  ruleTransaction,
+  type RuleScope,
+} from "./rule-history";
 import {
   applyAllocations,
   autoMatchReceipt,
   linkReceipt,
-  reclassify,
+  lockReceiptAllocations,
+  refreshReceiptAllocations,
   replaceAllocations,
 } from "./ledger";
-import { decimalMoney, parseMoney, validDate } from "../lib/money";
+import { parseMoney, validDate } from "../lib/money";
 import {
   matchingRule,
   contributionCategory,
@@ -110,6 +133,7 @@ import {
 import {
   getActiveAlerts,
   getAlertConfigSummary,
+  getOperationsHealth,
   saveAlertConfig,
   sendTestAlert,
 } from "./alerts";
@@ -145,6 +169,10 @@ async function handlePublicApi(request: NextRequest, route: string) {
   if (route === "health" && method === "GET") {
     await query("SELECT 1");
     return json({ ok: true });
+  }
+  if (route === "health/operations" && method === "GET") {
+    const health = await getOperationsHealth();
+    return json(health, health.ok ? 200 : 503);
   }
   if (route === "inbound/email" && method === "POST") {
     const token =
@@ -230,36 +258,32 @@ function dispatchApi(
       ["financial-overview", "spending-plan"].includes(route) &&
       method === "GET"
     ) {
+      const now = new Date();
       const month =
-        params.get("month") ||
-        new Intl.DateTimeFormat("sv-SE", {
-          timeZone: config.timeZone,
-          year: "numeric",
-          month: "2-digit",
-        }).format(new Date());
+        params.get("month") || monthInTimeZone(config.timeZone, now);
       const currency = currencyInput.parse(params.get("currency") || "EUR");
       return json(
         await (route === "financial-overview"
-          ? financialOverview(month, currency)
+          ? financialOverview(month, currency, now)
           : loadSpendingPlan(month, currency)),
       );
     }
     if (route === "spending-plan" && method === "POST") {
       const input = apiInputs.spendingPlan.parse(await request.json());
       return json(
-        await saveSpendingPlan(input.month, input.currency, input.plan),
+        await saveSpendingPlan(
+          input.month,
+          input.currency,
+          input.plan,
+          input.revisions,
+        ),
       );
     }
     if (route === "recurring" && method === "GET") {
-      const month =
-        params.get("month") ||
-        new Intl.DateTimeFormat("sv-SE", {
-          timeZone: config.timeZone,
-          year: "numeric",
-          month: "2-digit",
-        }).format(new Date());
       const currency = currencyInput.parse(params.get("currency") || "EUR");
-      return json(await recurringCharges(currency, month));
+      return json(
+        await recurringCharges(currency, params.get("month") || undefined),
+      );
     }
     if (route === "recurring/dismiss" && method === "POST") {
       const input = apiInputs.recurringDismiss.parse(await request.json());
@@ -395,13 +419,9 @@ function dispatchApi(
       return json(account);
     }
     if (["overview", "spending-analysis"].includes(route) && method === "GET") {
+      const now = new Date();
       const month =
-          params.get("month") ||
-          new Intl.DateTimeFormat("sv-SE", {
-            timeZone: config.timeZone,
-            year: "numeric",
-            month: "2-digit",
-          }).format(new Date()),
+          params.get("month") || monthInTimeZone(config.timeZone, now),
         currency = currencyInput.parse(params.get("currency") || "EUR");
       if (route === "overview")
         return json(
@@ -409,6 +429,7 @@ function dispatchApi(
             month,
             currency,
             params.has("months") ? Number(params.get("months")) : 1,
+            now,
           ),
         );
       const fromParam = params.get("from"),
@@ -628,10 +649,39 @@ function dispatchApi(
           ),
       });
     }
+    if (
+      segments[0] === "transactions" &&
+      segments.length === 3 &&
+      method === "POST"
+    ) {
+      if (segments[2] === "note") {
+        const id = uuid(segments[1]);
+        const { note } = apiInputs.transactionNote.parse(await request.json());
+        await transaction(async (db) => {
+          const [entry] = await query(
+            `UPDATE transactions t SET note=$2,updated_at=now()
+             WHERE t.id=$1 AND t.status<>'SUPERSEDED' AND ${transactionVisible} RETURNING t.id`,
+            [id, note],
+            db,
+          );
+          if (!entry) throw new AppError("Transaction not found.", 404);
+          await db.query(
+            "INSERT INTO corrections(entity,entity_id,change) VALUES('transaction',$1,$2)",
+            [id, JSON.stringify({ note })],
+          );
+        });
+        return json({ ok: true });
+      }
+      if (segments[2] === "confirm-income") {
+        await transaction((db) => confirmIncome(uuid(segments[1]), db));
+        return json({ ok: true });
+      }
+    }
     if (segments[0] === "transactions" && segments.length === 2) {
       const id = uuid(segments[1]);
       if (method === "DELETE") {
         await transaction(async (db) => {
+          await lockReceiptAllocations(db);
           const [entry] = await query(
             "SELECT t.id,a.source FROM transactions t JOIN accounts a ON a.id=t.account_id WHERE t.id=$1 FOR UPDATE OF t",
             [id],
@@ -650,9 +700,13 @@ function dispatchApi(
           await db.query("DELETE FROM transactions WHERE id=$1", [id]);
           for (const link of links)
             await db.query(
-              "UPDATE receipts SET status=CASE WHEN EXISTS(SELECT 1 FROM receipt_payments WHERE receipt_id=$1) THEN 'matched' ELSE 'ready' END WHERE id=$1",
+              "UPDATE receipts SET status='ready' WHERE id=$1 AND status='matched' AND NOT EXISTS(SELECT 1 FROM receipt_payments WHERE receipt_id=$1)",
               [link.receipt_id],
             );
+          await refreshReceiptAllocations(
+            links.map((link) => link.receipt_id),
+            db,
+          );
           await db.query(
             "INSERT INTO corrections(entity,entity_id,change) VALUES('transaction',$1,'{\"deleted\":true}')",
             [id],
@@ -662,7 +716,12 @@ function dispatchApi(
       }
       if (method === "GET") {
         const [entry] = await query(
-          "SELECT t.*,COALESCE(NULLIF(a.nickname,''),a.name) AS account_name,a.source FROM transactions t JOIN accounts a ON a.id=t.account_id WHERE t.id=$1 AND NOT a.ignored",
+          `SELECT t.*,COALESCE(NULLIF(a.nickname,''),a.name) AS account_name,a.source,
+            ${paymentDirectionConflict} AS payment_direction_conflict,
+             ${receiptCompletenessSql} AS receipt_completeness,
+             ${incomeReviewGroupSizeSql} AS income_review_group_size,
+             ${identifiableIncomeSenderSql} AS identifiable_income_sender
+           FROM transactions t JOIN accounts a ON a.id=t.account_id WHERE t.id=$1 AND NOT a.ignored`,
           [id],
         );
         if (!entry) throw new AppError("Transaction not found.", 404);
@@ -674,13 +733,21 @@ function dispatchApi(
           "SELECT r.id,r.filename,r.merchant,r.total,r.currency,r.status,p.amount AS linked_amount FROM receipts r JOIN receipt_payments p ON p.receipt_id=r.id WHERE p.transaction_id=$1",
           [id],
         );
-        return json({ ...entry, allocations, receipts });
+        return json({
+          ...entry,
+          allocations,
+          receipts,
+          receipt_review_required: await receiptReviewRequired(),
+        });
       }
       if (method === "POST") {
         const input = apiInputs.transactionUpdate.parse(await request.json());
         const count = await transaction(async (db) => {
+          // Rule deletion acquires its rule and payment locks in the opposite order.
+          await lockImportWindow(db);
           if (input.similarPattern !== undefined)
             await db.query("SELECT pg_advisory_xact_lock(4317004)");
+          await lockReceiptAllocations(db);
           const [entry] = await query<SimilarTransaction>(
             "SELECT * FROM transactions WHERE id=$1 FOR UPDATE",
             [id],
@@ -698,8 +765,10 @@ function dispatchApi(
             input.kind !== entry.kind &&
             (
               await query(
-                "SELECT 1 FROM receipt_payments WHERE transaction_id=$1",
-                [id],
+                `SELECT 1 FROM receipt_payments p JOIN receipts r ON r.id=p.receipt_id
+                 WHERE p.transaction_id=$1 AND (r.total IS NULL OR r.total=0 OR r.currency<>$2
+                   OR sign(r.total)=sign($3::bigint) OR $4<>CASE WHEN r.total>0 THEN 'expense' ELSE 'refund' END)`,
+                [id, entry.currency, entry.amount, input.kind],
                 db,
               )
             ).length
@@ -735,7 +804,7 @@ function dispatchApi(
             );
           }
           await db.query(
-            "UPDATE transactions SET kind=$2,note=$3,manual=$4,forecast_excluded=coalesce($5,forecast_excluded),updated_at=now() WHERE id=$1",
+            "UPDATE transactions SET kind=$2,note=coalesce($3,note),manual=$4,forecast_excluded=coalesce($5,forecast_excluded),updated_at=now() WHERE id=$1",
             [
               id,
               input.kind,
@@ -774,6 +843,11 @@ function dispatchApi(
                 : [];
             await replaceAllocations(id, allocations, expected, db);
           }
+          if (entry.kind === "income")
+            await db.query(
+              "DELETE FROM income_confirmations c USING transactions t WHERE c.transaction_id=t.id AND t.id=$1 AND t.kind<>'income'",
+              [id],
+            );
           await db.query(
             "INSERT INTO corrections(entity,entity_id,change) VALUES('transaction',$1,$2)",
             [id, JSON.stringify(input)],
@@ -918,6 +992,7 @@ function dispatchApi(
         )
           throw new AppError("Choose a spending category for this product.");
         await transaction(async (db) => {
+          await lockReceiptAllocations(db);
           const [receipt] = await query(
             "SELECT id FROM receipts WHERE id=$1 FOR UPDATE",
             [id],
@@ -947,13 +1022,7 @@ function dispatchApi(
           await db.query("UPDATE receipts SET updated_at=now() WHERE id=$1", [
             id,
           ]);
-          const links = await query(
-            "SELECT transaction_id FROM receipt_payments WHERE receipt_id=$1 ORDER BY transaction_id",
-            [id],
-            db,
-          );
-          for (const link of links)
-            await applyAllocations(link.transaction_id, db);
+          await refreshReceiptAllocations([id], db);
           await db.query(
             "INSERT INTO corrections(entity,entity_id,change) VALUES('receipt',$1,$2)",
             [id, JSON.stringify(input)],
@@ -1000,6 +1069,7 @@ function dispatchApi(
           );
         await transaction(async (db) => {
           await requireImportDate(input.purchased_at, db);
+          await lockReceiptAllocations(db);
           const [receipt] = await query(
             "SELECT * FROM receipts WHERE id=$1 FOR UPDATE",
             [id],
@@ -1041,8 +1111,7 @@ function dispatchApi(
                 "INSERT INTO product_mappings(retailer,product,category_id) VALUES($1,$2,$3) ON CONFLICT(retailer,product) DO UPDATE SET category_id=excluded.category_id",
                 [input.retailer, normalize(item.description), item.category_id],
               );
-          for (const link of links)
-            await applyAllocations(link.transaction_id, db);
+          await refreshReceiptAllocations([id], db);
           if (!links.length) await autoMatchReceipt(id, db);
           await db.query(
             "INSERT INTO corrections(entity,entity_id,change) VALUES('receipt',$1,$2)",
@@ -1054,6 +1123,7 @@ function dispatchApi(
       if (action === "link" && method === "POST") {
         const input = apiInputs.receiptLink.parse(await request.json());
         await transaction(async (db) => {
+          await lockReceiptAllocations(db);
           const [receipt] = await query(
             "SELECT currency FROM receipts WHERE id=$1",
             [id],
@@ -1082,6 +1152,16 @@ function dispatchApi(
     }
     if (route === "review/transactions" && method === "GET")
       return json(await transactionReviewQueue(params));
+    if (route === "review/receipts" && method === "GET")
+      return json(await receiptList(true));
+    if (route === "review/receipts/next" && method === "GET")
+      return json({
+        nextReceiptId: await nextReviewReceiptId(
+          uuid(params.get("after") || ""),
+        ),
+      });
+    if (route === "review/emails" && method === "GET")
+      return json(await emailReviewPage(params));
     if (route === "review" && method === "GET")
       return json({
         transactions: (
@@ -1090,9 +1170,7 @@ function dispatchApi(
           )
         ).rows,
         receipts: await receiptList(true),
-        emails: await query(
-          "SELECT id,sender,subject,status,error,received_at FROM inbound_emails WHERE status IN ('review','error') ORDER BY received_at DESC LIMIT 50",
-        ),
+        emails: (await emailReviewPage(new URLSearchParams())).rows,
       });
     if (route === "banks" && method === "GET")
       return json(
@@ -1217,11 +1295,15 @@ function dispatchApi(
         throw new AppError(
           "Investment and pension rules must match a payment merchant or description.",
         );
-      const [rule] = await query(
-        "INSERT INTO rules(field,pattern,category_id,priority) VALUES($1,$2,$3,$4) RETURNING id",
-        [input.field, input.pattern, input.category_id, input.priority],
-      );
-      if (input.applyExisting) await applyRulesToHistory();
+      const rule = await ruleTransaction(async (db) => {
+        const [created] = await query(
+          "INSERT INTO rules(field,pattern,category_id,priority) VALUES($1,$2,$3,$4) RETURNING id",
+          [input.field, input.pattern, input.category_id, input.priority],
+          db,
+        );
+        if (input.applyExisting) await applyRulesToHistory(db, input);
+        return created;
+      });
       return json(rule, 201);
     }
     if (route === "rules/preview" && method === "POST") {
@@ -1246,10 +1328,10 @@ function dispatchApi(
       return json(await similarCategoryRules());
     if (route === "rules/similar" && method === "DELETE") {
       const input = apiInputs.similarRuleDelete.parse(await request.json());
-      await transaction(async (db) => {
+      await ruleTransaction(async (db) => {
         if (!(await deleteSimilarCategoryRule(input, db)))
           throw new AppError("Remembered category not found.", 404);
-        await reclassify(db);
+        await applySimilarRuleDeletion(input, db);
       });
       return json({ ok: true });
     }
@@ -1257,12 +1339,14 @@ function dispatchApi(
       return json({ count: await applyRulesToHistory() });
     if (segments[0] === "rules" && segments.length === 2 && method === "POST") {
       const input = apiInputs.ruleUpdate.parse(await request.json());
-      await query("UPDATE rules SET enabled=$2,priority=$3 WHERE id=$1", [
-        uuid(segments[1]),
-        input.enabled,
-        input.priority,
-      ]);
-      await applyRulesToHistory();
+      await ruleTransaction(async (db) => {
+        const [rule] = await query<RuleScope>(
+          "UPDATE rules SET enabled=$2,priority=$3 WHERE id=$1 RETURNING field,pattern",
+          [uuid(segments[1]), input.enabled, input.priority],
+          db,
+        );
+        if (rule) await applyRulesToHistory(db, rule);
+      });
       return json({ ok: true });
     }
     if (
@@ -1270,8 +1354,14 @@ function dispatchApi(
       segments.length === 2 &&
       method === "DELETE"
     ) {
-      await query("DELETE FROM rules WHERE id=$1", [uuid(segments[1])]);
-      await applyRulesToHistory();
+      await ruleTransaction(async (db) => {
+        const [rule] = await query<RuleScope>(
+          "DELETE FROM rules WHERE id=$1 RETURNING field,pattern",
+          [uuid(segments[1])],
+          db,
+        );
+        if (rule) await applyRulesToHistory(db, rule);
+      });
       return json({ ok: true });
     }
     if (route === "categories" && method === "POST") {
@@ -1323,9 +1413,7 @@ function dispatchApi(
       return json(await saveBackupSchedule(input));
     }
     if (route === "settings/backup/run" && method === "POST") {
-      return json(
-        await runScheduledBackup({ throwOnBusy: true, throwOnError: true }),
-      );
+      return json(await runScheduledBackup({ manual: true }));
     }
     if (route === "settings/lidl" && method === "POST") {
       const input = apiInputs.lidlSave.parse(await request.json());
@@ -1375,7 +1463,7 @@ function dispatchApi(
     if (route === "emails" && method === "GET")
       return json(
         await query(
-          "SELECT id,sender,subject,status,error,receipt_ids,received_at FROM inbound_emails ORDER BY received_at DESC LIMIT 100",
+          "SELECT id,sender,subject,status,error,receipt_ids,received_at,resolved_at,retry_requested FROM inbound_emails ORDER BY received_at DESC LIMIT 100",
         ),
       );
     if (segments[0] === "emails" && segments.length === 2 && method === "GET")
@@ -1398,16 +1486,18 @@ function dispatchApi(
     }
     if (
       segments[0] === "emails" &&
-      segments[2] === "retry" &&
+      segments.length === 3 &&
       method === "POST"
     ) {
-      const id = uuid(segments[1]);
-      await query(
-        "UPDATE inbound_emails SET status='received',error=NULL WHERE id=$1",
-        [id],
-      );
-      await enqueue("email-parse", { emailId: id }, id);
-      return json({ ok: true }, 202);
+      const action = segments[2];
+      if (action === "retry") {
+        await retryEmail(uuid(segments[1]));
+        return json({ ok: true }, 202);
+      }
+      if (action === "resolve" || action === "reopen") {
+        await setEmailResolved(uuid(segments[1]), action === "resolve");
+        return json({ ok: true });
+      }
     }
     if (route === "imports" && method === "GET")
       return json(
@@ -1503,100 +1593,4 @@ export async function boundedBody(
     chunks.push(value);
   }
   return Buffer.concat(chunks);
-}
-async function exportCsv(params: URLSearchParams) {
-  const type = params.get("type") || "expenses";
-  if (!["expenses", "allocations", "items"].includes(type))
-    throw new AppError("Choose an export type.");
-  const values: unknown[] = [],
-    conditions: string[] = [];
-  const add = (sql: string, value: unknown) => {
-    values.push(value);
-    conditions.push(sql.replace("?", `$${values.length}`));
-  };
-  const alias = type === "items" ? "r" : "t",
-    date = type === "items" ? "purchased_at" : "booked_at";
-  if (type === "items" && params.get("currency"))
-    add(`${alias}.currency=?`, currencyInput.parse(params.get("currency")));
-  if (type === "items" && params.get("month")) {
-    const window = dateWindow(params.get("month")!);
-    add(`${alias}.${date}>=?`, window.from);
-    add(`${alias}.${date}<?`, window.to);
-  }
-  const filters = transactionFilters(params);
-  let rows;
-  if (type === "items")
-    rows = await query(
-      `SELECT r.purchased_at AS date,r.merchant,r.currency,i.description,i.quantity,i.unit,i.amount,c.name AS category FROM receipt_items i JOIN receipts r ON r.id=i.receipt_id JOIN categories c ON c.id=i.category_id WHERE r.status<>'duplicate' ${conditions.length ? `AND ${conditions.join(" AND ")}` : ""} ORDER BY date,i.position`,
-      values,
-    );
-  else if (type === "allocations")
-    rows = await query(
-      `SELECT t.booked_at AS date,t.merchant,t.currency,t.kind,a.amount,c.name AS category,a.source FROM allocations a JOIN transactions t ON t.id=a.transaction_id JOIN categories c ON c.id=a.category_id WHERE t.status='BOOK' AND ${filters.where} ORDER BY date,t.created_at,t.id`,
-      filters.values,
-    );
-  else
-    rows = await query(
-      `SELECT t.booked_at AS date,t.merchant,t.description,t.currency,t.amount,t.kind,t.status,t.note FROM transactions t WHERE ${filters.where} ORDER BY date,t.created_at,t.id`,
-      filters.values,
-    );
-  const columns =
-    type === "items"
-      ? [
-          "date",
-          "merchant",
-          "currency",
-          "description",
-          "quantity",
-          "unit",
-          "amount",
-          "category",
-        ]
-      : type === "allocations"
-        ? [
-            "date",
-            "merchant",
-            "currency",
-            "kind",
-            "amount",
-            "category",
-            "source",
-          ]
-        : [
-            "date",
-            "merchant",
-            "description",
-            "currency",
-            "amount",
-            "kind",
-            "status",
-            "note",
-          ];
-  const escape = (value: unknown, numeric = false) => {
-    let text = String(value ?? "");
-    if (!numeric && /^[=+\-@\t\r]/.test(text)) text = `'${text}`;
-    return `"${text.replace(/"/g, '""')}"`;
-  };
-  const csv = [
-    columns.join(","),
-    ...rows.map((row) =>
-      columns
-        .map((column) =>
-          escape(
-            column === "amount"
-              ? decimalMoney(row.amount, row.currency)
-              : row[column],
-            column === "amount",
-          ),
-        )
-        .join(","),
-    ),
-  ].join("\r\n");
-  return new NextResponse(csv, {
-    headers: {
-      "Content-Type": "text/csv; charset=utf-8",
-      "Content-Disposition": `attachment; filename="expenses-${type}.csv"`,
-      "Cache-Control": "private, no-store",
-    },
-  });
 }

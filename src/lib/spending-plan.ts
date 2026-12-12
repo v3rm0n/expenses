@@ -1,6 +1,16 @@
 import type { Contributions, MonthlyTotals } from "./spending-analysis";
 import { parseMoney, prorate } from "./money";
-import type { BillMatchResult } from "./recurring";
+import type {
+  BillMatchResult,
+  BillPayment,
+  RecurringCadence,
+} from "./recurring";
+
+export const billCadenceMonths: Record<RecurringCadence, number> = {
+  monthly: 1,
+  quarterly: 3,
+  yearly: 12,
+};
 
 export type SpendingPlanBill = {
   id: string;
@@ -9,6 +19,10 @@ export type SpendingPlanBill = {
   dueDay: number;
   status: "unpaid" | "pending" | "paid";
   categoryId: string | null;
+  cadence?: RecurringCadence;
+  dueMonth?: string | null;
+  paymentId?: string | null;
+  rejectedPaymentIds?: string[];
   matchMerchant?: string | null;
   matchPattern?: string | null;
 };
@@ -27,6 +41,15 @@ export type SpendingPlan = {
   bills: SpendingPlanBill[];
 };
 
+export type SpendingPlanRevisions = { monthly: string; annual: string };
+export type SpendingPlanSnapshot = {
+  plan: SpendingPlan;
+  revisions: SpendingPlanRevisions;
+  saved: boolean;
+  inheritedFrom: string | null;
+  cashUpdatedAt: string | null;
+};
+
 export const emptyPlan = (): SpendingPlan => ({
   income: null,
   spendingLimit: null,
@@ -40,6 +63,45 @@ export const emptyPlan = (): SpendingPlan => ({
   budgets: [],
   bills: [],
 });
+
+export function copyBillToAnotherMonth(
+  bill: SpendingPlanBill,
+): SpendingPlanBill {
+  return { ...bill, status: "unpaid", paymentId: null, rejectedPaymentIds: [] };
+}
+
+function monthIndex(month: string) {
+  const [year, number] = month.split("-").map(Number);
+  return year * 12 + number - 1;
+}
+
+type BillSchedule = Pick<SpendingPlanBill, "cadence" | "dueMonth" | "dueDay">;
+
+export function billDueDate(bill: BillSchedule, month: string) {
+  const interval = billCadenceMonths[bill.cadence ?? "monthly"];
+  if (interval > 1) {
+    if (!bill.dueMonth) return null;
+    const elapsed = monthIndex(month) - monthIndex(bill.dueMonth);
+    if (elapsed < 0 || elapsed % interval !== 0) return null;
+  }
+  const day = Math.min(bill.dueDay, monthTiming(month, `${month}-01`).days);
+  return `${month}-${String(day).padStart(2, "0")}`;
+}
+
+export function nextBillDueDate(
+  bill: BillSchedule,
+  month: string,
+  skipMonth = false,
+) {
+  const interval = billCadenceMonths[bill.cadence ?? "monthly"];
+  const from = monthIndex(month) + Number(skipMonth);
+  const anchor = interval === 1 ? from : monthIndex(bill.dueMonth || month);
+  const next =
+    anchor + Math.max(0, Math.ceil((from - anchor) / interval)) * interval;
+  const year = String(Math.floor(next / 12)).padStart(4, "0");
+  const number = String((next % 12) + 1).padStart(2, "0");
+  return billDueDate(bill, `${year}-${number}`);
+}
 
 export function monthTiming(month: string, today: string) {
   const [year, number] = month.split("-").map(Number);
@@ -111,6 +173,7 @@ export type PlanCategory = {
   color: string;
   amount: number;
   oneOffAmount?: number;
+  excludedPaceAmount?: number;
 };
 export type PlanningInputs = {
   month: string;
@@ -130,6 +193,8 @@ export type PlanningInputs = {
     count: number;
   };
   categories: PlanCategory[];
+  // A derived bank balance covers only the wallets with usable balances.
+  cashPendingOutgoing?: number;
 };
 
 export function spendingOutlook(input: PlanningInputs) {
@@ -159,25 +224,16 @@ export function spendingOutlook(input: PlanningInputs) {
     timing.status === "past"
       ? []
       : plan.bills
-          .filter((bill) => bill.status === "unpaid")
-          .map((bill) => ({
-            ...bill,
-            date: `${input.month}-${String(Math.min(bill.dueDay, timing.days)).padStart(2, "0")}`,
-          }))
+          .flatMap((bill) => {
+            const date = billDueDate(bill, input.month);
+            return bill.status === "unpaid" && date ? [{ ...bill, date }] : [];
+          })
           .sort((a, b) => a.date.localeCompare(b.date));
   const unpaidTotal = unpaidBills.reduce((sum, bill) => sum + bill.amount, 0);
   const paceCategories = input.categories.map((category) => {
     const budget = plan.budgets.find((row) => row.categoryId === category.id);
     const flexible = budget?.flexible ?? projectsDailyPace(category.id);
-    const paid = plan.bills
-      .filter(
-        (bill) => bill.status === "paid" && bill.categoryId === category.id,
-      )
-      .reduce((sum, bill) => sum + bill.amount, 0);
-    // Both are exclusions from repetition, not deductions from actual spending.
-    // Use the larger exclusion where a one-off payment is also a paid bill.
-    const oneOff = category.oneOffAmount ?? 0;
-    const excluded = oneOff + Math.max(0, paid - Math.max(0, oneOff));
+    const excluded = category.excludedPaceAmount ?? category.oneOffAmount ?? 0;
     return {
       ...category,
       flexible,
@@ -185,17 +241,11 @@ export function spendingOutlook(input: PlanningInputs) {
       pace: flexible ? Math.max(0, category.amount - excluded) : 0,
     };
   });
-  const unassignedPaid = plan.bills
-    .filter((bill) => bill.status === "paid" && !bill.categoryId)
-    .reduce((sum, bill) => sum + bill.amount, 0);
-  // A paid bill without a category is already in booked spending, but its
-  // category is unknown. Remove it from total spending rather than from the
-  // daily-pace categories, so rent booked in Housing cannot cancel groceries.
   const variableSpent = Math.max(
     0,
     Math.min(
       paceCategories.reduce((sum, row) => sum + row.pace, 0),
-      input.spending - unassignedPaid,
+      input.spending,
     ),
   );
   const variableRemaining =
@@ -252,11 +302,10 @@ export function spendingOutlook(input: PlanningInputs) {
   const billsBeforePayday = unpaidBills.filter(
     (bill) => !payday || bill.date < payday,
   );
-  // The optional cash balance is explicitly a booked balance before pending payments.
   const cashBeforePayday =
     timing.status === "current" && plan.cashBalance !== null
       ? plan.cashBalance -
-        activePending.outgoing -
+        (input.cashPendingOutgoing ?? activePending.outgoing) -
         billsBeforePayday.reduce((sum, bill) => sum + bill.amount, 0) -
         plan.buffer
       : null;
@@ -317,9 +366,14 @@ export function spendingOutlook(input: PlanningInputs) {
 }
 
 export type AccountBalanceSnapshot = {
-  source?: string;
-  ignored?: boolean;
-  currency?: string | null;
+  source: string;
+  ignored: boolean;
+  currency: string | null;
+  linked: boolean;
+  consent_active: boolean;
+  balance_refreshed_at: Date | string | null;
+  balance_error: string | null;
+  pending_outgoing: number;
   balance?: {
     balances?: Array<{
       balance_type?: string;
@@ -328,46 +382,102 @@ export type AccountBalanceSnapshot = {
   } | null;
 };
 
-const BALANCE_PRIORITY = ["CLBD", "ITBD", "CLAV", "ITAV"] as const;
+const BALANCE_PRIORITY = ["ITBD", "CLBD", "ITAV", "CLAV"] as const;
+const BALANCE_MAX_AGE_MS = 48 * 3600000;
 
 export function syncedCashBalance(
   accounts: AccountBalanceSnapshot[],
   currency: string,
-): number | null {
+  now = Date.now(),
+) {
   let total = 0;
-  let found = false;
+  let pendingOutgoing = 0;
+  let included = 0;
+  let available = 0;
+  let inactive = 0;
+  let stale = 0;
+  let missing = 0;
+  let oldestRefresh = now;
   for (const account of accounts) {
     if (account.source !== "bank" || account.ignored) continue;
-    const balances = account.balance?.balances;
-    if (!Array.isArray(balances)) continue;
-    const match = BALANCE_PRIORITY.map((type) =>
-      balances.find(
-        (b) =>
-          b.balance_type === type &&
-          b.balance_amount?.currency?.toUpperCase() === currency &&
-          b.balance_amount?.amount !== undefined,
-      ),
-    ).find(Boolean);
-    if (!match?.balance_amount?.amount) continue;
-    try {
-      total += parseMoney(match.balance_amount.amount, currency);
-      found = true;
-    } catch {
-      /* Skip malformed balance payloads from external bank APIs. */
+    if (
+      account.currency &&
+      ![currency, "XXX"].includes(account.currency.toUpperCase())
+    )
+      continue;
+    if (!account.linked || !account.consent_active) {
+      inactive++;
+      continue;
     }
+    const refreshed = account.balance_refreshed_at
+      ? new Date(account.balance_refreshed_at).getTime()
+      : null;
+    if (refreshed !== null && now - refreshed > BALANCE_MAX_AGE_MS) {
+      stale++;
+      continue;
+    }
+    const balances = account.balance?.balances;
+    if (
+      account.balance_error ||
+      refreshed === null ||
+      !Array.isArray(balances)
+    ) {
+      missing++;
+      continue;
+    }
+    const match = BALANCE_PRIORITY.flatMap((type) =>
+      balances.flatMap((balance) => {
+        if (
+          balance?.balance_type !== type ||
+          typeof balance.balance_amount?.currency !== "string" ||
+          balance.balance_amount.currency.toUpperCase() !== currency ||
+          typeof balance.balance_amount.amount !== "string"
+        )
+          return [];
+        try {
+          return [
+            {
+              type,
+              amount: parseMoney(balance.balance_amount.amount, currency),
+            },
+          ];
+        } catch {
+          return [];
+        }
+      }),
+    )[0];
+    if (!match) {
+      missing++;
+      continue;
+    }
+    total += match.amount;
+    included++;
+    oldestRefresh = Math.min(oldestRefresh, refreshed);
+    if (match.type === "ITBD" || match.type === "CLBD")
+      pendingOutgoing += account.pending_outgoing;
+    else available++;
   }
-  return found ? total : null;
+  return {
+    amount: included ? total : null,
+    pendingOutgoing,
+    included,
+    available,
+    inactive,
+    stale,
+    missing,
+    refreshedAt: included ? new Date(oldestRefresh).toISOString() : null,
+  };
 }
 
-export type FinancialOverview = PlanningInputs & {
-  cashUpdatedAt: string | null;
-  cashBalanceSource?: "manual" | "bank" | null;
-  inheritedFrom?: string | null;
-  saved: boolean;
-  billMatches: BillMatchResult[];
-  trend: MonthlyTotals[];
-  comparison: { spending: number; months: number } | null;
-  uncategorized: { count: number; amount: number };
-  unallocatedCash: number;
-  outlook: ReturnType<typeof spendingOutlook>;
-};
+export type FinancialOverview = PlanningInputs &
+  SpendingPlanSnapshot & {
+    cashBalanceSource?: "manual" | "bank" | null;
+    bankCash?: ReturnType<typeof syncedCashBalance> | null;
+    billMatches: BillMatchResult[];
+    billPayments: BillPayment[];
+    trend: MonthlyTotals[];
+    comparison: { spending: number; months: number } | null;
+    uncategorized: { count: number; amount: number };
+    unallocatedCash: number;
+    outlook: ReturnType<typeof spendingOutlook>;
+  };

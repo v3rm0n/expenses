@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import {
   evaluateAlerts,
+  backupHealth,
   formatWebhookRequest,
   isBackupDue,
   maskWebhookUrl,
@@ -31,6 +32,12 @@ function healthyInput(): AlertEvaluationInput {
     lidlEnabled: true,
     lidlError: null,
     workerAt: "2026-05-15T11:58:00.000Z",
+    backup: {
+      frequency: "off",
+      enabledAt: null,
+      lastBackupAt: null,
+      lastStatus: null,
+    },
     failedEmailsCount: 0,
     budgets: [
       {
@@ -152,14 +159,80 @@ describe("alert evaluation", () => {
       severity: "critical",
       category: "budget",
       fingerprint: "budget:2026-05:EUR:restaurants",
-      href: "/",
+      href: "/goals?month=2026-05&currency=EUR&category=restaurants",
     });
     expect(alerts[1]).toMatchObject({
       severity: "warning",
       category: "budget",
       fingerprint: "budget:2026-05:EUR:groceries",
-      href: "/",
+      href: "/goals?month=2026-05&currency=EUR&category=groceries",
     });
+    const url = "https://expenses.example.com" + alerts[0].href;
+    expect(
+      JSON.parse(
+        formatWebhookRequest("generic", alerts, "https://expenses.example.com")
+          .body,
+      ).url,
+    ).toBe(url);
+    expect(
+      formatWebhookRequest("ntfy", alerts, "https://expenses.example.com")
+        .headers.Click,
+    ).toBe(url);
+  });
+
+  it("reports failed and overdue backups, and resolves the incident after a successful retry", () => {
+    const input = healthyInput();
+    input.backup = {
+      ...input.backup,
+      frequency: "daily",
+      enabledAt: "2026-05-15T11:50:00Z",
+    };
+    expect(backupHealth(input.backup, NOW)).toBe("ok");
+
+    input.backup.lastBackupAt = "2026-05-14T11:00:00Z";
+    const overdue = evaluateAlerts(input, { now: NOW });
+    expect(overdue).toEqual([
+      expect.objectContaining({
+        title: "Scheduled backup is overdue",
+        severity: "warning",
+        href: "/settings?section=backups",
+      }),
+    ]);
+    const first = selectAlertsToDispatch(overdue, {}, { now: NOW });
+    expect(
+      selectAlertsToDispatch(overdue, first.nextSent, { now: NOW }).toSend,
+    ).toEqual([]);
+
+    input.backup.lastStatus = "error";
+    const failed = evaluateAlerts(input, { now: NOW });
+    expect(failed[0]).toMatchObject({
+      title: "Scheduled backup failed",
+      fingerprint: overdue[0].fingerprint,
+      severity: "critical",
+    });
+    const escalated = selectAlertsToDispatch(failed, first.nextSent, {
+      now: NOW,
+    });
+    expect(escalated.toSend).toEqual(failed);
+    expect(
+      selectAlertsToDispatch(failed, escalated.nextSent, { now: NOW }).toSend,
+    ).toEqual([]);
+
+    input.backup.frequency = "off";
+    expect(evaluateAlerts(input, { now: NOW })).toEqual([]);
+    input.backup = {
+      ...input.backup,
+      frequency: "daily",
+      lastStatus: "ok",
+      lastBackupAt: NOW.toISOString(),
+    };
+    expect(evaluateAlerts(input, { now: NOW })).toEqual([]);
+    input.backup.lastStatus = "error";
+    const nextFailure = evaluateAlerts(input, { now: NOW });
+    expect(
+      selectAlertsToDispatch(nextFailure, escalated.nextSent, { now: NOW })
+        .toSend,
+    ).toEqual(nextFailure);
   });
 });
 
@@ -222,6 +295,7 @@ describe("alert deduplication and escalation", () => {
         consent: false,
         sync: true,
         worker: true,
+        backup: true,
         budget: true,
       },
     });
@@ -350,22 +424,45 @@ describe("webhook payload formatting", () => {
     expect(req.headers.Authorization).toBeUndefined();
     expect(req.body).toBe("Session expired.");
   });
+
+  it.each(["Üür", "Rent – May", "Rent 🏡"])(
+    "constructs an ntfy request with %s",
+    async (title) => {
+      for (const alerts of [
+        [{ ...sampleAlerts[0], title }],
+        [{ ...sampleAlerts[0], title }, sampleAlerts[1]],
+      ]) {
+        const { headers, body } = formatWebhookRequest(
+          "ntfy",
+          alerts,
+          "https://expenses.example.com",
+        );
+        const request = new Request("https://ntfy.example.com/topic", {
+          method: "POST",
+          headers,
+          body,
+        });
+        expect(request.headers.get("Title")).toBe("Expenses notification");
+        expect(await request.text()).toContain(title);
+      }
+    },
+  );
 });
 
 describe("backup retention pruning and schedule timing", () => {
   it("selects only older automated backup archives beyond retentionCount", () => {
     const files = [
-      "expenses-2026-05-10T02-00-00-000Z.enc",
-      "expenses-2026-05-12T02-00-00-000Z.enc",
-      "expenses-2026-05-11T02-00-00-000Z.enc",
-      "expenses-2026-05-14T02-00-00-000Z.enc",
-      "expenses-2026-05-13T02-00-00-000Z.enc",
+      "expenses-scheduled-2026-05-10T02-00-00-000Z-12345678-1234-1234-1234-123456789abc.enc",
+      "expenses-scheduled-2026-05-12T02-00-00-000Z-12345678-1234-1234-1234-123456789abc.enc",
+      "expenses-scheduled-2026-05-11T02-00-00-000Z-12345678-1234-1234-1234-123456789abc.enc",
+      "expenses-scheduled-2026-05-14T02-00-00-000Z-12345678-1234-1234-1234-123456789abc.enc",
+      "expenses-scheduled-2026-05-13T02-00-00-000Z-12345678-1234-1234-1234-123456789abc.enc",
       "manual-archive.enc",
       "README.txt",
     ];
     expect(selectBackupsToPrune(files, 3)).toEqual([
-      "expenses-2026-05-11T02-00-00-000Z.enc",
-      "expenses-2026-05-10T02-00-00-000Z.enc",
+      "expenses-scheduled-2026-05-11T02-00-00-000Z-12345678-1234-1234-1234-123456789abc.enc",
+      "expenses-scheduled-2026-05-10T02-00-00-000Z-12345678-1234-1234-1234-123456789abc.enc",
     ]);
   });
 
@@ -373,21 +470,25 @@ describe("backup retention pruning and schedule timing", () => {
     const dir = await mkdtemp(path.join(tmpdir(), "expenses-prune-test-"));
     try {
       const files = [
-        "expenses-2026-05-01T00-00-00-000Z.enc",
-        "expenses-2026-05-02T00-00-00-000Z.enc",
-        "expenses-2026-05-03T00-00-00-000Z.enc",
+        "expenses-scheduled-2026-05-01T00-00-00-000Z-12345678-1234-1234-1234-123456789abc.enc",
+        "expenses-scheduled-2026-05-02T00-00-00-000Z-12345678-1234-1234-1234-123456789abc.enc",
+        "expenses-scheduled-2026-05-03T00-00-00-000Z-12345678-1234-1234-1234-123456789abc.enc",
         "custom-keep.enc",
+        "expenses-2026-05-01T00-00-00-000Z.enc",
       ];
       for (const name of files) {
         await writeFile(path.join(dir, name), "synthetic-backup");
       }
       const removed = await pruneBackupDirectory(dir, 2);
-      expect(removed).toEqual(["expenses-2026-05-01T00-00-00-000Z.enc"]);
+      expect(removed).toEqual([
+        "expenses-scheduled-2026-05-01T00-00-00-000Z-12345678-1234-1234-1234-123456789abc.enc",
+      ]);
       const remaining = (await readdir(dir)).sort();
       expect(remaining).toEqual([
         "custom-keep.enc",
-        "expenses-2026-05-02T00-00-00-000Z.enc",
-        "expenses-2026-05-03T00-00-00-000Z.enc",
+        "expenses-2026-05-01T00-00-00-000Z.enc",
+        "expenses-scheduled-2026-05-02T00-00-00-000Z-12345678-1234-1234-1234-123456789abc.enc",
+        "expenses-scheduled-2026-05-03T00-00-00-000Z-12345678-1234-1234-1234-123456789abc.enc",
       ]);
     } finally {
       await rm(dir, { recursive: true, force: true });

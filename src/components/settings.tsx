@@ -1,7 +1,7 @@
 "use client";
 import { ISODateInput } from "./iso-date-input";
 import { useSearchParams } from "next/navigation";
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
   Landmark,
   ArrowUpRight,
@@ -257,8 +257,10 @@ export function ConnectionsView({ context: ctx }: { context: AppContext }) {
                   </div>
                   <div className="connection-facts">
                     <div>
-                      <span>Last successful sync</span>
-                      <strong>{dateTime(connection.last_sync_at)}</strong>
+                      <span>Last complete import</span>
+                      <strong>
+                        {dateTime(connection.last_sync_at, ctx.state.timeZone)}
+                      </strong>
                     </div>
                     <div>
                       <span>Consent expires</span>
@@ -337,9 +339,49 @@ export function ConnectionsView({ context: ctx }: { context: AppContext }) {
                       : "Linked bank account"}{" "}
                   · {account.currency || "Multiple currencies"}
                 </p>
+                {account.source === "bank" && (
+                  <div className="connection-facts">
+                    <div>
+                      {!account.ignored &&
+                        account.connection_status === "active" &&
+                        !account.linked && (
+                          <Badge variant="warning">Missing from consent</Badge>
+                        )}
+                      {!account.ignored &&
+                        account.connection_status === "disconnected" && (
+                          <Badge variant="warning">Disconnected</Badge>
+                        )}
+                      <span>Last successful import</span>
+                      <strong>
+                        {dateTime(account.last_sync_at, ctx.state.timeZone)}
+                      </strong>
+                    </div>
+                    <div>
+                      <span>Last balance refresh</span>
+                      <strong>
+                        {dateTime(
+                          account.balance_refreshed_at,
+                          ctx.state.timeZone,
+                        )}
+                      </strong>
+                    </div>
+                  </div>
+                )}
+                {!account.ignored &&
+                  account.linked &&
+                  account.connection_status === "active" && (
+                    <ErrorMessage message={account.balance_error ?? null} />
+                  )}
                 {account.balance?.balances
-                  ?.filter((b) =>
-                    ["CLBD", "CLAV", "ITBD", "ITAV"].includes(b.balance_type),
+                  ?.filter(
+                    (b) =>
+                      b?.balance_amount &&
+                      ["CLBD", "CLAV", "ITBD", "ITAV"].includes(
+                        b.balance_type,
+                      ) &&
+                      typeof b.balance_amount.amount === "string" &&
+                      /^[-+]?\d+(?:\.\d+)?$/.test(b.balance_amount.amount) &&
+                      /^[A-Z]{3}$/.test(b.balance_amount.currency),
                   )
                   .slice(0, 2)
                   .map((balance, i) => (
@@ -801,6 +843,8 @@ export function SettingsView({ context: ctx }: { context: AppContext }) {
         status: string;
         error: string | null;
         received_at: string;
+        resolved_at: string | null;
+        retry_requested: boolean;
       }>
     >("emails", ctx.revision, 10000),
     imports = useData<
@@ -915,11 +959,11 @@ export function SettingsView({ context: ctx }: { context: AppContext }) {
             </div>
             <div>
               <span>Timezone</span>
-              <strong>Europe/Tallinn</strong>
+              <strong>{ctx.state.timeZone}</strong>
             </div>
             <div>
               <span>Last worker heartbeat</span>
-              <strong>{dateTime(s.workerAt)}</strong>
+              <strong>{dateTime(s.workerAt, ctx.state.timeZone)}</strong>
             </div>
             <div>
               <span>Banking credentials</span>
@@ -1134,14 +1178,16 @@ export function SettingsView({ context: ctx }: { context: AppContext }) {
                         <small className="danger-text">{email.error}</small>
                       )}
                     </td>
-                    <td>{dateTime(email.received_at)}</td>
+                    <td>{dateTime(email.received_at, ctx.state.timeZone)}</td>
                     <td>
                       <Badge
                         variant={
-                          email.status === "complete" ? "success" : "warning"
+                          email.status === "complete" || email.resolved_at
+                            ? "success"
+                            : "warning"
                         }
                       >
-                        {email.status}
+                        {email.resolved_at ? "resolved" : email.status}
                       </Badge>
                     </td>
                     <td>
@@ -1158,24 +1204,26 @@ export function SettingsView({ context: ctx }: { context: AppContext }) {
                         >
                           Original
                         </a>
-                        {!["complete", "verification"].includes(
-                          email.status,
-                        ) && (
-                          <button
-                            className="text-link"
-                            onClick={async () => {
-                              try {
-                                await api(`emails/${email.id}/retry`, {});
-                                ctx.notify("Email queued for retry.");
-                                ctx.refresh();
-                              } catch (e) {
-                                setError((e as Error).message);
-                              }
-                            }}
-                          >
-                            Retry
-                          </button>
-                        )}
+                        {!email.resolved_at &&
+                          !["complete", "verification"].includes(
+                            email.status,
+                          ) && (
+                            <button
+                              className="text-link"
+                              disabled={email.retry_requested}
+                              onClick={async () => {
+                                try {
+                                  await api(`emails/${email.id}/retry`, {});
+                                  ctx.notify("Email queued for retry.");
+                                  ctx.refresh();
+                                } catch (e) {
+                                  setError((e as Error).message);
+                                }
+                              }}
+                            >
+                              {email.retry_requested ? "Retry queued" : "Retry"}
+                            </button>
+                          )}
                       </div>
                     </td>
                   </tr>
@@ -1252,7 +1300,7 @@ export function SettingsView({ context: ctx }: { context: AppContext }) {
             <tbody>
               {imports.data?.map((run) => (
                 <tr key={run.id}>
-                  <td>{dateTime(run.started_at)}</td>
+                  <td>{dateTime(run.started_at, ctx.state.timeZone)}</td>
                   <td className="capitalize">{run.type}</td>
                   <td>
                     <Badge
@@ -1398,7 +1446,7 @@ function LidlForm({
           </>
         )}
         <span className="muted small">
-          Last import: {dateTime(connection?.lastSyncAt)}
+          Last import: {dateTime(connection?.lastSyncAt, ctx.state.timeZone)}
         </span>
       </div>
       <p className="muted small">
@@ -1614,6 +1662,7 @@ function AlertsSettingsPanel({ context: ctx }: { context: AppContext }) {
   const [consent, setConsent] = useState(true);
   const [sync, setSync] = useState(true);
   const [worker, setWorker] = useState(true);
+  const [backup, setBackup] = useState(true);
   const [budget, setBudget] = useState(true);
   const [budgetThresholdPercent, setBudgetThresholdPercent] = useState(85);
   const [initialized, setInitialized] = useState(false);
@@ -1628,6 +1677,7 @@ function AlertsSettingsPanel({ context: ctx }: { context: AppContext }) {
     setConsent(cfg.categories.consent);
     setSync(cfg.categories.sync);
     setWorker(cfg.categories.worker);
+    setBackup(cfg.categories.backup);
     setBudget(cfg.categories.budget);
     setBudgetThresholdPercent(cfg.budgetThresholdPercent);
     setInitialized(true);
@@ -1643,7 +1693,7 @@ function AlertsSettingsPanel({ context: ctx }: { context: AppContext }) {
         format,
         webhookUrl: webhookUrl.trim() || undefined,
         token: token.trim() || undefined,
-        categories: { consent, sync, worker, budget },
+        categories: { consent, sync, worker, backup, budget },
         budgetThresholdPercent,
       });
       setWebhookUrl("");
@@ -1679,7 +1729,7 @@ function AlertsSettingsPanel({ context: ctx }: { context: AppContext }) {
         enabled,
         format,
         clearToken: true,
-        categories: { consent, sync, worker, budget },
+        categories: { consent, sync, worker, backup, budget },
         budgetThresholdPercent,
       });
       setToken("");
@@ -1811,6 +1861,15 @@ function AlertsSettingsPanel({ context: ctx }: { context: AppContext }) {
               <label className="checkbox">
                 <input
                   type="checkbox"
+                  checked={backup}
+                  onChange={(e) => setBackup(e.target.checked)}
+                  disabled={busy}
+                />
+                Scheduled backup health
+              </label>
+              <label className="checkbox">
+                <input
+                  type="checkbox"
                   checked={budget}
                   onChange={(e) => setBudget(e.target.checked)}
                   disabled={busy}
@@ -1846,7 +1905,9 @@ function AlertsSettingsPanel({ context: ctx }: { context: AppContext }) {
           </div>
           <p className="muted small">
             Last notification sent:{" "}
-            {cfg?.lastDispatchedAt ? dateTime(cfg.lastDispatchedAt) : "Never"}
+            {cfg?.lastDispatchedAt
+              ? dateTime(cfg.lastDispatchedAt, ctx.state.timeZone)
+              : "Never"}
           </p>
         </form>
       )}
@@ -1855,6 +1916,14 @@ function AlertsSettingsPanel({ context: ctx }: { context: AppContext }) {
 }
 
 function BackupSchedulePanel({ context: ctx }: { context: AppContext }) {
+  const showBackups = useSearchParams().get("section") === "backups";
+  const panelRef = useRef<HTMLElement | null>(null);
+  useEffect(() => {
+    if (!showBackups) return;
+    panelRef.current?.focus({ preventScroll: true });
+    panelRef.current?.scrollIntoView({ block: "start" });
+  }, [showBackups]);
+
   const backup = useData<BackupScheduleStatus>(
     "settings/backup",
     ctx.revision,
@@ -1914,10 +1983,15 @@ function BackupSchedulePanel({ context: ctx }: { context: AppContext }) {
   };
 
   return (
-    <section className="panel">
+    <section
+      className="panel"
+      ref={panelRef}
+      tabIndex={-1}
+      aria-label="Scheduled backups"
+    >
       <SectionTitle
         title="Scheduled backups"
-        description="Run encrypted database and receipt backups automatically and prune old archives."
+        description="Run encrypted backups automatically and keep the latest scheduled archives."
       />
       {backup.loading && !data ? (
         <Loading />
@@ -1927,7 +2001,9 @@ function BackupSchedulePanel({ context: ctx }: { context: AppContext }) {
             <div>
               <span>Last backup</span>
               <strong>
-                {data?.lastBackupAt ? dateTime(data.lastBackupAt) : "Never"}
+                {data?.lastBackupAt
+                  ? dateTime(data.lastBackupAt, ctx.state.timeZone)
+                  : "Never"}
               </strong>
             </div>
             <div>
@@ -1977,7 +2053,7 @@ function BackupSchedulePanel({ context: ctx }: { context: AppContext }) {
                 </select>
               </label>
               <label>
-                Keep latest backups
+                Keep latest scheduled backups
                 <input
                   type="number"
                   min={1}
@@ -2003,9 +2079,8 @@ function BackupSchedulePanel({ context: ctx }: { context: AppContext }) {
               </button>
             </div>
             <p className="muted small">
-              Automated backups use the same AES-256-GCM format as{" "}
-              <code>npm run backup</code> and are stored in the configured
-              backups directory.
+              Run backup now saves an archive outside scheduled retention and
+              resets the interval until the next automatic backup.
             </p>
           </form>
         </>

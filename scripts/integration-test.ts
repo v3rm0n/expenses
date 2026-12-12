@@ -26,7 +26,9 @@ import type { BankTransaction } from "../src/lib/types";
 const database = await isolatedDatabase("integration"),
   restored = await isolatedDatabase("restore");
 const temporary = await mkdtemp(path.join(tmpdir(), "expenses-test-"));
-process.env.DATABASE_URL = database.url;
+const databaseInDifferentTimeZone = new URL(database.url);
+databaseInDifferentTimeZone.searchParams.set("options", "-c TimeZone=UTC");
+process.env.DATABASE_URL = databaseInDifferentTimeZone.toString();
 process.env.DATA_DIR = path.join(temporary, "originals");
 const signingKey = generateKeyPairSync("rsa", {
   modulusLength: 2048,
@@ -46,12 +48,18 @@ const {
   syncBank,
   completeBankAuthorization,
 } = await import("../src/server/banking");
-const { storeReceipt, processReceipt, extractDocument } =
+const { storeReceipt, processReceipt, extractDocument, storageFile } =
   await import("../src/server/receipts");
 const { overview, spendingAnalysis, receiptDetail, receiptPage, receiptList } =
   await import("../src/server/reporting");
-const { receiveEmail, processEmail, readEmailMessage } =
-  await import("../src/server/email");
+const {
+  emailReviewPage,
+  processEmail,
+  readEmailMessage,
+  receiveEmail,
+  retryEmail,
+  setEmailResolved,
+} = await import("../src/server/email");
 const { applyAllocations, autoMatchReceipt, linkReceipt, reclassify } =
   await import("../src/server/ledger");
 const { getQueue } = await import("../src/server/queue");
@@ -68,6 +76,208 @@ const check = (message: string, fn: () => Promise<void>) =>
   });
 try {
   await migrate();
+  await check(
+    "operations health tracks worker outages and scheduled backup recovery",
+    async () => {
+      const { NextRequest } = await import("next/server");
+      const { handleApi } = await import("../src/server/api");
+      const { getActiveAlerts } = await import("../src/server/alerts");
+      const { runScheduledBackup, saveBackupSchedule } =
+        await import("../src/server/backup");
+      const endpoint = (segments: string[]) =>
+        handleApi(
+          new NextRequest(`${config.appUrl}/api/${segments.join("/")}`),
+          segments,
+        );
+      const health = async (status: number, worker: string, backup: string) => {
+        const liveness = await endpoint(["health"]);
+        assert.equal(liveness.status, 200);
+        assert.deepEqual(await liveness.json(), { ok: true });
+
+        const operations = await endpoint(["health", "operations"]);
+        assert.equal(operations.status, status);
+        assert.deepEqual(await operations.json(), {
+          ok: status === 200,
+          worker,
+          backup,
+        });
+        assert.match(operations.headers.get("cache-control") ?? "", /no-store/);
+      };
+      const backupAlert = async () =>
+        (await getActiveAlerts()).find((alert) => alert.category === "backup");
+      await health(503, "missing", "off");
+      await query(
+        "INSERT INTO settings (key,value,updated_at) VALUES ('worker_heartbeat','true',now()-interval '11 minutes')",
+      );
+      await health(503, "stale", "off");
+      await query(
+        "UPDATE settings SET updated_at=now() WHERE key='worker_heartbeat'",
+      );
+      await health(200, "ok", "off");
+
+      await saveBackupSchedule({ frequency: "daily", retentionCount: 2 });
+      await health(200, "ok", "ok");
+      await query(`UPDATE settings SET value=value || '{"enabledAt":"2000-01-01T00:00:00Z"}'
+      WHERE key='backup:schedule'`);
+      await health(503, "ok", "overdue");
+      assert.equal((await backupAlert())?.href, "/settings?section=backups");
+
+      const unusableDirectory = path.join(temporary, "unusable-backup-dir");
+      await writeFile(unusableDirectory, "test fixture");
+      assert.equal(
+        (await runScheduledBackup({ backupDir: unusableDirectory })).lastStatus,
+        "error",
+      );
+      await health(503, "ok", "failed");
+      assert.equal((await backupAlert())?.severity, "critical");
+      await saveBackupSchedule({ frequency: "off", retentionCount: 2 });
+      await health(200, "ok", "off");
+      assert.equal(await backupAlert(), undefined);
+
+      await saveBackupSchedule({ frequency: "daily", retentionCount: 2 });
+      // Re-enabling the schedule must respect the automatic retry backoff.
+      assert.equal(
+        (await runScheduledBackup({ backupDir: unusableDirectory })).lastStatus,
+        "error",
+      );
+      await query(`UPDATE settings SET value=value || '{"lastAutomaticFailureAt":"2000-01-01T00:00:00Z"}'
+        WHERE key='backup:schedule'`);
+      const recovered = await runScheduledBackup({
+        backupDir: path.join(temporary, "scheduled-backups"),
+      });
+      assert.equal(
+        recovered.lastStatus,
+        "ok",
+        recovered.lastError ?? undefined,
+      );
+      await health(200, "ok", "ok");
+      assert.equal(await backupAlert(), undefined);
+      await query(
+        "DELETE FROM settings WHERE key IN ('worker_heartbeat','backup:schedule')",
+      );
+    },
+  );
+
+  await check(
+    "webhook delivery preserves concurrent alert settings and destination-specific deduplication",
+    async () => {
+      const {
+        dispatchPendingAlerts,
+        getAlertConfigSummary,
+        saveAlertConfig,
+        sendTestAlert,
+      } = await import("../src/server/alerts");
+      const categories = {
+        consent: false,
+        sync: false,
+        worker: true,
+        backup: false,
+        budget: false,
+      };
+      const original = {
+        enabled: true,
+        format: "generic" as const,
+        webhookUrl: "https://old.example.com/topic",
+        categories,
+        budgetThresholdPercent: 85,
+      };
+      const fetch = globalThis.fetch;
+      try {
+        await saveAlertConfig(original);
+        globalThis.fetch = async (url) => {
+          assert.equal(String(url), original.webhookUrl);
+          return new Response(null, { status: 503 });
+        };
+        assert.deepEqual(await dispatchPendingAlerts(), { sent: 0 });
+        assert.match(
+          (await getAlertConfigSummary()).lastError ?? "",
+          /HTTP 503/,
+        );
+
+        // Change an unrelated setting while delivery is running and reject duplicate dispatch.
+        globalThis.fetch = async (url) => {
+          assert.equal(String(url), original.webhookUrl);
+          assert.deepEqual(await dispatchPendingAlerts(), { sent: 0 });
+          const saved = await saveAlertConfig({
+            ...original,
+            budgetThresholdPercent: 92,
+          });
+          assert.equal(saved.budgetThresholdPercent, 92);
+          return new Response(null, { status: 204 });
+        };
+        assert.deepEqual(await dispatchPendingAlerts(), { sent: 1 });
+        const delivered = await getAlertConfigSummary();
+        assert.equal(delivered.budgetThresholdPercent, 92);
+        assert.ok(delivered.lastDispatchedAt);
+        assert.equal(delivered.lastError, null);
+        assert.deepEqual(await dispatchPendingAlerts(), { sent: 0 });
+
+        const next = {
+          ...original,
+          webhookUrl: "https://next.example.com/topic",
+        };
+        await saveAlertConfig(next);
+        globalThis.fetch = async (url) => {
+          assert.equal(String(url), next.webhookUrl);
+          await saveAlertConfig({ ...next, enabled: false });
+          return new Response(null, { status: 503 });
+        };
+        assert.deepEqual(await dispatchPendingAlerts(), { sent: 0 });
+        const disabled = await getAlertConfigSummary();
+        assert.equal(disabled.enabled, false);
+        assert.equal(disabled.lastError, null);
+        assert.equal(disabled.lastDispatchedAt, null);
+
+        const replacement = {
+          ...original,
+          webhookUrl: "https://replacement.example.com/topic",
+        };
+        await saveAlertConfig(next);
+        globalThis.fetch = async (url) => {
+          assert.equal(String(url), next.webhookUrl);
+          await saveAlertConfig(replacement);
+          return new Response(null, { status: 204 });
+        };
+        assert.deepEqual(await dispatchPendingAlerts(), { sent: 1 });
+        const replaced = await getAlertConfigSummary();
+        assert.equal(replaced.webhookHost, "replacement.example.com");
+        assert.equal(replaced.lastDispatchedAt, null);
+
+        globalThis.fetch = async (url) => {
+          assert.equal(String(url), replacement.webhookUrl);
+          return new Response(null, { status: 204 });
+        };
+        assert.deepEqual(await dispatchPendingAlerts(), { sent: 1 });
+        assert.deepEqual(await dispatchPendingAlerts(), { sent: 0 });
+
+        globalThis.fetch = async (url) => {
+          assert.equal(String(url), replacement.webhookUrl);
+          await saveAlertConfig({ ...original, clearWebhook: true });
+          return new Response(null, { status: 503 });
+        };
+        await assert.rejects(sendTestAlert(), /HTTP 503/);
+        const cleared = await getAlertConfigSummary();
+        assert.equal(cleared.hasWebhook, false);
+        assert.equal(cleared.enabled, false);
+        assert.equal(cleared.lastDispatchedAt, null);
+        assert.equal(cleared.lastError, null);
+      } finally {
+        globalThis.fetch = fetch;
+        await query(
+          "DELETE FROM settings WHERE key IN ('alerts:config','alerts:sent')",
+        );
+      }
+    },
+  );
+
+  await check(
+    "rule history is atomic and bounded by affected records",
+    async () => {
+      const { testRuleHistory } =
+        await import("../tests/rule-history-integration");
+      await testRuleHistory();
+    },
+  );
   await check(
     "ignoring accounts hides stored transactions and totals reversibly",
     async () => {
@@ -443,9 +653,8 @@ try {
       const { saveSpendingPlan, loadSpendingPlan, financialOverview } =
         await import("../src/server/spending-plan");
       const { emptyPlan } = await import("../src/lib/spending-plan");
-      const today = new Intl.DateTimeFormat("sv-SE", {
-        timeZone: "Europe/Tallinn",
-      }).format(new Date());
+      const { dateInTimeZone } = await import("../src/lib/dates");
+      const today = dateInTimeZone(config.timeZone);
       const month = today.slice(0, 7);
       const [account] = await query(
         "INSERT INTO accounts(identification_hash,name,currency) VALUES('planning-test','Planning test','BRL') RETURNING id",
@@ -493,20 +702,31 @@ try {
           investmentAnnual: 12000,
           budgets: [{ categoryId: "groceries", amount: 20000, flexible: true }],
         };
-        const saved = await saveSpendingPlan(month, "BRL", plan);
+        const initial = await loadSpendingPlan(month, "BRL");
+        const saved = await saveSpendingPlan(
+          month,
+          "BRL",
+          plan,
+          initial.revisions,
+        );
         assert.ok(saved.cashUpdatedAt);
         assert.deepEqual((await loadSpendingPlan(month, "BRL")).plan, plan);
-        const same = await saveSpendingPlan(month, "BRL", {
-          ...plan,
-          income: 110000,
-        });
+        const same = await saveSpendingPlan(
+          month,
+          "BRL",
+          {
+            ...plan,
+            income: 110000,
+          },
+          saved.revisions,
+        );
         assert.equal(same.cashUpdatedAt, saved.cashUpdatedAt);
         const other = await loadSpendingPlan(
           `${month.slice(0, 4)}-${month.endsWith("-01") ? "02" : "01"}`,
           "BRL",
         );
         assert.equal(other.saved, false);
-        assert.equal(other.plan.income, null);
+        assert.equal(other.plan.income, month.endsWith("-01") ? 110000 : null);
         assert.equal(other.plan.investmentAnnual, 12000);
         assert.equal(
           (await loadSpendingPlan(month, "AUD")).plan.investmentAnnual,
@@ -543,12 +763,17 @@ try {
           [account.id],
         );
         await assert.rejects(
-          saveSpendingPlan(month, "BRL", {
-            ...plan,
-            budgets: [
-              { categoryId: "nonexistent", amount: 10, flexible: true },
-            ],
-          }),
+          saveSpendingPlan(
+            month,
+            "BRL",
+            {
+              ...plan,
+              budgets: [
+                { categoryId: "nonexistent", amount: 10, flexible: true },
+              ],
+            },
+            same.revisions,
+          ),
           /existing spending categories/,
         );
       } finally {
@@ -562,6 +787,388 @@ try {
             `annual-goals:BRL:${month.slice(0, 4)}`,
           ]);
         });
+      }
+    },
+  );
+  await check(
+    "plan revisions guard concurrent edits, shared years and inherited plans",
+    async () => {
+      const { saveSpendingPlan, loadSpendingPlan } =
+        await import("../src/server/spending-plan");
+      const currency = "ISK";
+      const [january, february, march] = ["2030-01", "2030-02", "2030-03"];
+      const status409 = { status: 409 };
+      try {
+        const blank = await loadSpendingPlan(january, currency);
+        const competing = await Promise.allSettled(
+          [10, 20].map((buffer) =>
+            saveSpendingPlan(
+              january,
+              currency,
+              { ...blank.plan, buffer },
+              blank.revisions,
+            ),
+          ),
+        );
+        const [winner] = competing.filter(
+          (result) => result.status === "fulfilled",
+        );
+        const [loser] = competing.filter(
+          (result) => result.status === "rejected",
+        );
+        assert.ok(winner);
+        assert.equal(loser?.reason.status, 409);
+        const first = await loadSpendingPlan(january, currency);
+        assert.deepEqual(first, winner.value);
+
+        const inherited = await loadSpendingPlan(february, currency);
+        assert.equal(inherited.inheritedFrom, january);
+        await saveSpendingPlan(
+          january,
+          currency,
+          { ...first.plan, buffer: 42 },
+          first.revisions,
+        );
+        await assert.rejects(
+          saveSpendingPlan(
+            february,
+            currency,
+            { ...inherited.plan, spendingLimit: 50 },
+            inherited.revisions,
+          ),
+          status409,
+        );
+
+        const olderSource = await loadSpendingPlan(march, currency);
+        const freshFebruary = await loadSpendingPlan(february, currency);
+        const savedFebruary = await saveSpendingPlan(
+          february,
+          currency,
+          { ...freshFebruary.plan, spendingLimit: 50 },
+          freshFebruary.revisions,
+        );
+        await assert.rejects(
+          saveSpendingPlan(
+            march,
+            currency,
+            olderSource.plan,
+            olderSource.revisions,
+          ),
+          status409,
+        );
+        assert.equal(
+          (await loadSpendingPlan(march, currency)).inheritedFrom,
+          february,
+        );
+
+        const freshJanuary = await loadSpendingPlan(january, currency);
+        const januaryWithTarget = await saveSpendingPlan(
+          january,
+          currency,
+          { ...freshJanuary.plan, investmentAnnual: 5000 },
+          freshJanuary.revisions,
+        );
+        assert.equal(
+          januaryWithTarget.revisions.monthly,
+          freshJanuary.revisions.monthly,
+        );
+        await assert.rejects(
+          saveSpendingPlan(
+            february,
+            currency,
+            { ...savedFebruary.plan, buffer: 30 },
+            savedFebruary.revisions,
+          ),
+          status409,
+        );
+        const currentFebruary = await loadSpendingPlan(february, currency);
+        assert.equal(currentFebruary.plan.investmentAnnual, 5000);
+        assert.equal(currentFebruary.plan.buffer, 42);
+        assert.equal(
+          currentFebruary.revisions.monthly,
+          savedFebruary.revisions.monthly,
+        );
+        const reconciled = await saveSpendingPlan(
+          february,
+          currency,
+          { ...currentFebruary.plan, buffer: 30 },
+          currentFebruary.revisions,
+        );
+        assert.equal(reconciled.plan.buffer, 30);
+        assert.equal(reconciled.plan.investmentAnnual, 5000);
+        assert.equal(
+          reconciled.revisions.annual,
+          januaryWithTarget.revisions.annual,
+        );
+      } finally {
+        await query("DELETE FROM settings WHERE key=ANY($1::text[])", [
+          [january, february, march]
+            .map((month) => `spending-plan:${currency}:${month}`)
+            .concat(`annual-goals:${currency}:2030`),
+        ]);
+      }
+    },
+  );
+  await check(
+    "pending windows use the app day across DST even in a different database timezone",
+    async () => {
+      const { financialOverview } = await import("../src/server/spending-plan");
+      const { monthBillMatchTransactions } =
+        await import("../src/server/recurring");
+      const zone = config.timeZone;
+      const currency = "NZD";
+      const [account] = await query(
+        "INSERT INTO accounts(identification_hash,name,currency) VALUES('timezone-test','Timezone test',$1) RETURNING id",
+        [currency],
+      );
+      try {
+        config.timeZone = "America/New_York";
+        const [databaseZone] = await query(
+          "SELECT current_setting('TimeZone') AS zone",
+        );
+        assert.equal(databaseZone.zone, "UTC");
+        await query(
+          `INSERT INTO transactions(account_id,source_key,amount,kind,status,booked_at,value_at,merchant,currency,created_at)
+         VALUES ($1,'outside',-10,'expense','PDNG',NULL,NULL,'Outside',$2,'2026-03-08T04:59:00Z'),
+                ($1,'inside',-20,'expense','PDNG',NULL,NULL,'Inside',$2,'2026-03-08T05:00:00Z'),
+                ($1,'calendar-date',-30,'expense','PDNG',NULL,'2026-03-08','Calendar',$2,'2026-03-08T04:59:00Z')`,
+          [account.id, currency],
+        );
+        const before = new Date("2026-04-07T03:59:00Z");
+        const after = new Date("2026-04-07T04:00:00Z");
+        assert.equal(
+          (await overview("2026-04", currency, 1, before)).pending.amount,
+          60,
+        );
+        assert.equal(
+          (await overview("2026-04", currency, 1, after)).pending.amount,
+          50,
+        );
+        const report = await financialOverview("2026-04", currency, after);
+        assert.equal(report.today, "2026-04-07");
+        assert.equal(report.pending.spending, 50);
+        // Outstanding holds can span months, but April bills only match April payments.
+        assert.deepEqual(
+          await monthBillMatchTransactions("2026-04", currency, report.today),
+          [],
+        );
+        await query(
+          `INSERT INTO transactions(account_id,source_key,amount,kind,status,booked_at,value_at,merchant,currency,created_at)
+         VALUES ($1,'previous-month',-10,'expense','PDNG',NULL,NULL,'Outside',$2,'2026-04-01T03:59:00Z'),
+                ($1,'start-of-month',-20,'expense','PDNG',NULL,NULL,'Inside',$2,'2026-04-01T04:00:00Z'),
+                ($1,'explicit-date',-30,'expense','PDNG',NULL,'2026-04-01','Calendar',$2,'2026-04-01T03:59:00Z')`,
+          [account.id, currency],
+        );
+        assert.deepEqual(
+          (await monthBillMatchTransactions("2026-04", currency, report.today))
+            .map(({ merchant, date }) => [merchant, date])
+            .sort(),
+          [
+            ["Calendar", "2026-04-01"],
+            ["Inside", "2026-04-01"],
+          ],
+        );
+      } finally {
+        config.timeZone = zone;
+        await query("DELETE FROM transactions WHERE account_id=$1", [
+          account.id,
+        ]);
+        await query("DELETE FROM accounts WHERE id=$1", [account.id]);
+      }
+    },
+  );
+  await check(
+    "bill payment allocation and settlement preserve actuals and reserve ambiguous obligations",
+    async () => {
+      const { saveSpendingPlan, loadSpendingPlan, financialOverview } =
+        await import("../src/server/spending-plan");
+      const { emptyPlan } = await import("../src/lib/spending-plan");
+      const today = new Intl.DateTimeFormat("sv-SE", {
+        timeZone: config.timeZone,
+      }).format(new Date());
+      const month = today.slice(0, 7);
+      const currency = "ISK";
+      const [account] = await query(
+        "INSERT INTO accounts(identification_hash,name,currency) VALUES('bill-allocations-test','Bill allocation test',$1) RETURNING id",
+        [currency],
+      );
+      const add = async (
+        merchant: string,
+        amount: number,
+        status: "BOOK" | "PDNG" = "BOOK",
+        excluded = false,
+      ) => {
+        const [row] = await query<{ id: string }>(
+          `INSERT INTO transactions(account_id,source_key,amount,kind,status,booked_at,merchant,currency,forecast_excluded)
+           VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id`,
+          [
+            account.id,
+            randomUUID(),
+            amount,
+            amount > 0 ? "refund" : "expense",
+            status,
+            today,
+            merchant,
+            currency,
+            excluded,
+          ],
+        );
+        return row.id;
+      };
+      const allocations = (id: string, rows: [string, number][]) =>
+        transaction(async (db) => {
+          for (const [category, amount] of rows)
+            await db.query(
+              "INSERT INTO allocations VALUES($1,$2,$3,'manual')",
+              [id, category, amount],
+            );
+        });
+      const base = {
+        ...emptyPlan(),
+        spendingLimit: 20000,
+        cashBalance: 20000,
+        budgets: [{ categoryId: "housing", amount: 10000, flexible: true }],
+      };
+      const bill = {
+        id: randomUUID(),
+        name: "Synthetic provider",
+        amount: 4000,
+        dueDay: Number(today.slice(8, 10)),
+        status: "paid" as const,
+        categoryId: "housing",
+        matchMerchant: "Synthetic provider",
+      };
+      const second = { ...bill, id: randomUUID(), status: "unpaid" as const };
+      try {
+        const oneOff = await add("Synthetic one-off", -5000, "BOOK", true);
+        await allocations(oneOff, [["transport", 5000]]);
+        const paid = await add(bill.name, -4000);
+        await allocations(paid, [
+          ["transport", 3000],
+          ["groceries", 1000],
+        ]);
+        const everyday = await add("Synthetic everyday", -4000);
+        await allocations(everyday, [["transport", 4000]]);
+        const refund = await add(
+          "Synthetic one-off refund",
+          1000,
+          "BOOK",
+          true,
+        );
+        await allocations(refund, [["transport", -1000]]);
+        await saveSpendingPlan(
+          month,
+          currency,
+          {
+            ...base,
+            bills: [bill, second],
+          },
+          (await loadSpendingPlan(month, currency)).revisions,
+        );
+        const overview = () => financialOverview(month, currency);
+        const manual = await overview();
+        assert.equal(manual.spending, 12000);
+        assert.equal(manual.outlook.variableSpent, 8000);
+        assert.equal(manual.outlook.unpaidTotal, 4000);
+        assert.equal(manual.outlook.allowance, 4000);
+        assert.equal(manual.outlook.cashBeforePayday, 16000);
+        assert.equal(manual.billMatches[1].review, "ambiguous");
+        assert.deepEqual(manual.billMatches[1].candidateIds, [paid]);
+
+        await saveSpendingPlan(
+          month,
+          currency,
+          {
+            ...base,
+            bills: [{ ...bill, paymentId: paid }, second],
+          },
+          (await loadSpendingPlan(month, currency)).revisions,
+        );
+        const distinct = await overview();
+        assert.equal(distinct.spending, 12000);
+        assert.equal(distinct.outlook.variableSpent, 4000);
+        assert.deepEqual(
+          distinct.categories
+            .filter((category) =>
+              ["transport", "groceries", "housing"].includes(category.id),
+            )
+            .map(({ id, amount, excludedPaceAmount }) => [
+              id,
+              amount,
+              excludedPaceAmount,
+            ])
+            .sort(),
+          [
+            ["groceries", 1000, 1000],
+            ["housing", 0, 0],
+            ["transport", 11000, 7000],
+          ],
+        );
+        await query(
+          "UPDATE transactions SET forecast_excluded=true WHERE id=$1",
+          [paid],
+        );
+        const overlap = await overview();
+        assert.equal(
+          overlap.outlook.variableSpent,
+          distinct.outlook.variableSpent,
+        );
+        assert.equal(
+          overlap.outlook.forecastSpending,
+          distinct.outlook.forecastSpending,
+        );
+        assert.deepEqual(
+          overlap.outlook.categories.map(({ projected }) => projected),
+          distinct.outlook.categories.map(({ projected }) => projected),
+        );
+
+        const pending = await add(bill.name, -4000, "PDNG");
+        await saveSpendingPlan(
+          month,
+          currency,
+          {
+            ...base,
+            bills: [
+              { ...bill, paymentId: paid },
+              { ...second, paymentId: pending, status: "pending" },
+            ],
+          },
+          (await loadSpendingPlan(month, currency)).revisions,
+        );
+        const waiting = await overview();
+        assert.equal(waiting.pending.spending, 4000);
+        assert.equal(waiting.outlook.unpaidTotal, 0);
+        assert.equal(waiting.outlook.allowance, manual.outlook.allowance);
+        assert.equal(
+          waiting.outlook.cashBeforePayday,
+          manual.outlook.cashBeforePayday,
+        );
+        const booked = await add(bill.name, -4000);
+        await allocations(booked, [["transport", 4000]]);
+        await query(
+          "UPDATE transactions SET status='SUPERSEDED',settled_by=$2 WHERE id=$1",
+          [pending, booked],
+        );
+        const settled = await overview();
+        assert.equal(settled.billMatches[1].transactionId, booked);
+        assert.equal(settled.billMatches[1].effectiveStatus, "paid");
+        assert.equal(settled.pending.spending, 0);
+        assert.equal(settled.outlook.allowance, waiting.outlook.allowance);
+        assert.equal(
+          settled.outlook.forecastSpending,
+          waiting.outlook.forecastSpending,
+        );
+      } finally {
+        await query("DELETE FROM transactions WHERE account_id=$1", [
+          account.id,
+        ]);
+        await query("DELETE FROM accounts WHERE id=$1", [account.id]);
+        await query("DELETE FROM settings WHERE key=ANY($1::text[])", [
+          [
+            `spending-plan:${currency}:${month}`,
+            `annual-goals:${currency}:${month.slice(0, 4)}`,
+          ],
+        ]);
       }
     },
   );
@@ -601,6 +1208,16 @@ try {
           );
         };
         await add("alias-first", "Test Branch One", -1000);
+        await transaction(async (db) => {
+          await db.query(
+            `UPDATE allocations SET amount=700 WHERE transaction_id=(SELECT id FROM transactions WHERE account_id=$1 AND source_key='alias-first')`,
+            [account.id],
+          );
+          await db.query(
+            `INSERT INTO allocations SELECT id,'gifts',300,'manual' FROM transactions WHERE account_id=$1 AND source_key='alias-first'`,
+            [account.id],
+          );
+        });
         await add("alias-second", "Test Branch Two", -2000);
         const group = await saveMerchantGroup({
           name: "Test Company",
@@ -619,23 +1236,85 @@ try {
           report.merchants.find((row) => row.merchant === "Test Company"),
           { merchant: "Test Company", amount: 3300, count: 4 },
         );
+        await add("alias-similar", "Test Company Mart", -120);
+        await query(
+          `UPDATE transactions SET note='Test Company' WHERE account_id=$1 AND source_key='alias-unrelated'`,
+          [account.id],
+        );
+        await query(
+          `INSERT INTO transactions(account_id,source_key,amount,kind,status,booked_at,merchant,currency)
+          VALUES ($1,'alias-income',400,'income','BOOK','2038-01-15','Test Company','EUR'),
+                 ($1,'alias-pending',-320,'expense','PDNG','2038-01-15','Test Company','EUR')`,
+          [account.id],
+        );
         const analysis = await spendingAnalysis("2038-01", "EUR", 1);
-        assert.equal(
-          analysis.merchants.find((row) => row.merchant === "Test Company")
-            ?.amount,
-          3300,
-        );
-        const filtered = await transactionList(
-          new URLSearchParams({ search: "Test Company", account: account.id }),
-        );
-        assert.equal(filtered.count, 4);
+        const { merchantProfile, transactionsDrillThroughUrl } =
+          await import("../src/lib/spending-analysis");
+        const merchant = "Test Company";
+        const profile = merchantProfile(analysis, merchant);
+        assert.equal(profile.totalSpend, 3300);
+        assert.equal(profile.transactionCount, 4);
+        assert.equal(profile.averagePurchase, 825);
+        assert.deepEqual(profile.monthly, [
+          { month: "2038-01", amount: 3300, count: 4 },
+        ]);
+        const drill = (category?: string, exact = true) =>
+          new URL(
+            transactionsDrillThroughUrl({
+              from: analysis.from,
+              to: analysis.to,
+              currency: analysis.currency,
+              selectedMonth: "2038-01",
+              merchant: exact ? merchant : undefined,
+              category,
+            }),
+            "http://localhost",
+          ).searchParams;
+        const filtered = await transactionList(drill());
+        assert.equal(filtered.count, profile.transactionCount);
+        assert.equal(-filtered.bookedTotal, profile.totalSpend);
         assert.ok(
           filtered.rows.every(
             (row) =>
-              row.merchant_group === "Test Company" &&
-              row.merchant !== "Test Company",
+              row.merchant_group === merchant && row.merchant !== merchant,
           ),
         );
+        const grocery = merchantProfile(
+          analysis,
+          merchant,
+          "2038-01",
+          "groceries",
+        );
+        const groceryList = await transactionList(drill("groceries"));
+        assert.equal(groceryList.count, grocery.transactionCount);
+        assert.equal(groceryList.categoryTotal, grocery.totalSpend);
+        assert.equal(grocery.totalSpend, 3000);
+        await query(
+          `INSERT INTO transactions(account_id,source_key,amount,kind,status,booked_at,merchant,currency)
+          VALUES ($1,'alias-remainder',-400,'expense','BOOK','2038-01-15','Test Branch One','EUR')`,
+          [account.id],
+        );
+        const withRemainder = await spendingAnalysis("2038-01", "EUR", 1);
+        const uncategorized = merchantProfile(
+          withRemainder,
+          merchant,
+          "2038-01",
+          "uncategorized",
+        );
+        const uncategorizedList = await transactionList(drill("uncategorized"));
+        assert.equal(uncategorized.transactionCount, 1);
+        assert.equal(uncategorizedList.count, uncategorized.transactionCount);
+        assert.equal(uncategorizedList.categoryTotal, uncategorized.totalSpend);
+        await query(
+          "DELETE FROM transactions WHERE account_id=$1 AND source_key='alias-remainder'",
+          [account.id],
+        );
+        const periodList = await transactionList(drill(undefined, false));
+        assert.equal(periodList.count, 6);
+        const freeText = await transactionList(
+          new URLSearchParams({ search: merchant, account: account.id }),
+        );
+        assert.equal(freeText.count, 8);
         const originalSearch = await transactionList(
           new URLSearchParams({ search: "Branch One", account: account.id }),
         );
@@ -692,6 +1371,31 @@ try {
         await query("DELETE FROM transactions WHERE account_id=$1", [
           account.id,
         ]);
+        await query("DELETE FROM accounts WHERE id=$1", [account.id]);
+      }
+    },
+  );
+  await check(
+    "year-over-year history coverage distinguishes a zero month from a gap before import",
+    async () => {
+      const [account] = await query(
+        `INSERT INTO accounts(identification_hash,name,currency,history_from,history_to)
+      VALUES('coverage-test','Coverage test','SEK','2023-02-01','2024-03-31') RETURNING id`,
+      );
+      try {
+        const feb = await spendingAnalysis("2024-02", "SEK", 1);
+        assert.equal(feb.months[0].spending, 0);
+        assert.equal(feb.previousYear?.activeMonths, 0);
+        assert.equal(feb.previousYear?.comparable, true);
+        assert.equal(feb.coverage[0].coveredDays, 29);
+        assert.equal(feb.previousYear?.coverage[0].coveredDays, 28);
+        const quarter = await spendingAnalysis("2024-03", "SEK", 3);
+        assert.equal(quarter.previousYear?.comparable, false);
+        assert.deepEqual(
+          quarter.previousYear?.coverage.map((month) => month.coveredDays),
+          [0, 28, 31],
+        );
+      } finally {
         await query("DELETE FROM accounts WHERE id=$1", [account.id]);
       }
     },
@@ -1960,6 +2664,146 @@ try {
       "complete",
     );
   });
+  await check(
+    "email review paginates, resolves, reopens and retries without duplicating a manual upload",
+    async () => {
+      const { applicationState } = await import("../src/server/reporting");
+      const { getActiveAlerts } = await import("../src/server/alerts");
+      await query(
+        "INSERT INTO owner(id,name,password_hash) VALUES(1,'Email review test','unused')",
+      );
+      const [nonReceipt, attachment] = await Promise.all([
+        receiveEmail(
+          Buffer.from(
+            "From: sender@example.test\r\nSubject: Just checking in\r\n\r\nHello!",
+          ),
+        ),
+        receiveEmail(
+          Buffer.from(
+            [
+              "From: sender@example.test",
+              "Subject: Attachment for review",
+              'Content-Type: multipart/mixed; boundary="fixture"',
+              "",
+              "--fixture",
+              'Content-Type: text/plain; name="manual-review.txt"',
+              'Content-Disposition: attachment; filename="manual-review.txt"',
+              "Content-Transfer-Encoding: base64",
+              "",
+              Buffer.from(receiptText("Rimi", "manual-email-review")).toString(
+                "base64",
+              ),
+              "--fixture--",
+              "",
+            ].join("\r\n"),
+          ),
+        ),
+      ]);
+      try {
+        await processEmail(nonReceipt.id);
+        const { storage_path } = (
+          await query("SELECT storage_path FROM inbound_emails WHERE id=$1", [
+            attachment.id,
+          ])
+        )[0];
+        const original = await readFile(storageFile(storage_path));
+        await rm(storageFile(storage_path));
+        await assert.rejects(
+          processEmail(attachment.id),
+          /could not be processed/,
+        );
+        const alertId = "sync:emails:error";
+        const hasAlert = async () =>
+          (await getActiveAlerts()).some((alert) => alert.id === alertId);
+        assert.equal(await hasAlert(), true);
+        assert.equal((await applicationState()).review.emails, 2);
+        await writeFile(storageFile(storage_path), original);
+
+        const manual = await storeReceipt(
+          Buffer.from(receiptText("Rimi", "manual-email-review")),
+          "manual-review.txt",
+        );
+        await setEmailResolved(attachment.id, true);
+        await processEmail(attachment.id); // A pending background retry respects the acknowledgement.
+        assert.equal(await hasAlert(), false);
+        assert.equal((await applicationState()).review.emails, 1);
+        const resolved = await emailReviewPage(
+          new URLSearchParams({ status: "resolved" }),
+        );
+        assert.equal(resolved.rows[0].id, attachment.id);
+        assert.equal(
+          (await readEmailMessage(attachment.id)).subject,
+          "Attachment for review",
+        );
+        await setEmailResolved(attachment.id, false);
+        assert.equal(await hasAlert(), true);
+
+        await query(`INSERT INTO inbound_emails(source_key,storage_path,status,received_at)
+        SELECT 'email-review-fixture-' || i,'unused','review',now()+interval '1 minute'
+        FROM generate_series(1,50) i`);
+        const first = await emailReviewPage(new URLSearchParams());
+        const second = await emailReviewPage(
+          new URLSearchParams({ page: "2" }),
+        );
+        assert.equal(first.count, 52);
+        assert.equal(first.rows.length, 50);
+        assert.deepEqual(
+          new Set(second.rows.map((row) => row.id)),
+          new Set([nonReceipt.id, attachment.id]),
+        );
+        assert.equal(
+          new Set([...first.rows, ...second.rows].map((row) => row.id)).size,
+          52,
+        );
+
+        await retryEmail(nonReceipt.id);
+        await processEmail(nonReceipt.id);
+        assert.equal(
+          (await emailReviewPage(new URLSearchParams({ page: "2" }))).rows.find(
+            (row) => row.id === nonReceipt.id,
+          )?.status,
+          "review",
+        );
+        await setEmailResolved(nonReceipt.id, true);
+        await retryEmail(attachment.id);
+        await processEmail(attachment.id);
+        await processEmail(attachment.id);
+        assert.deepEqual(
+          (
+            await query(
+              "SELECT status,receipt_ids,retry_requested FROM inbound_emails WHERE id=$1",
+              [attachment.id],
+            )
+          )[0],
+          {
+            status: "complete",
+            receipt_ids: [manual.id],
+            retry_requested: false,
+          },
+        );
+        assert.equal(
+          (
+            await query(
+              "SELECT count(*)::int AS count FROM receipts WHERE file_hash=$1",
+              [digest(receiptText("Rimi", "manual-email-review"))],
+            )
+          )[0].count,
+          1,
+        );
+        assert.equal(await hasAlert(), false);
+        const last = await emailReviewPage(new URLSearchParams({ page: "2" }));
+        assert.equal(last.page, 1);
+        assert.equal(last.count, 50);
+        assert.equal((await applicationState()).review.emails, 50);
+      } finally {
+        await query(
+          "DELETE FROM inbound_emails WHERE id=ANY($1::uuid[]) OR source_key LIKE 'email-review-fixture-%'",
+          [[nonReceipt.id, attachment.id]],
+        );
+        await query("DELETE FROM owner WHERE id=1");
+      }
+    },
+  );
   await check(
     "Rimi review receipts reprocess, match once and preserve product corrections without changing spending",
     async () => {
@@ -4668,7 +5512,7 @@ KUUPÄEV: 02.10.2026`;
     async () => {
       const { NextRequest } = await import("next/server");
       const { POST } = await import("../src/app/api/mcp/route");
-      const { handleApi } = await import("../src/server/api");
+      const { handleApi, handleMcpApi } = await import("../src/server/api");
       const base = "http://127.0.0.1:4317";
       const previousWriteToken = config.mcpWriteToken;
       config.mcpWriteToken = randomBytes(32).toString("hex");
@@ -4723,6 +5567,50 @@ KUUPÄEV: 02.10.2026`;
         );
         ownerSeeded = true;
 
+        const { emptyPlan } = await import("../src/lib/spending-plan");
+        const annualBill = {
+          id: randomUUID(),
+          name: "Synthetic annual bill",
+          cadence: "yearly",
+          dueMonth: "2028-02",
+          dueDay: 31,
+          amount: 12000,
+          status: "unpaid",
+          categoryId: null,
+          rejectedPaymentIds: [],
+        };
+        const planningPeriod = { month: "2028-01", currency: "NZD" };
+        const plan = { ...emptyPlan(), bills: [annualBill] };
+        const beforeSave = await successful(
+          "get_spending_plan",
+          planningPeriod,
+        );
+        await successful("save_spending_plan", {
+          body: { ...planningPeriod, plan, revisions: beforeSave.revisions },
+        });
+        const planRead = await successful("get_spending_plan", planningPeriod);
+        assert.deepEqual(planRead.plan, plan);
+        const inherited = await successful("get_spending_plan", {
+          ...planningPeriod,
+          month: "2028-02",
+        });
+        assert.deepEqual(inherited.plan, {
+          ...plan,
+          bills: [{ ...annualBill, paymentId: null }],
+        });
+        const invalidBill = { ...annualBill, dueMonth: null };
+        assert.ok(
+          (
+            await call("save_spending_plan", {
+              body: {
+                ...planningPeriod,
+                revisions: planRead.revisions,
+                plan: { ...plan, bills: [invalidBill] },
+              },
+            })
+          ).isError,
+        );
+
         const transportReply = await handleApi(
           new NextRequest(new URL("/api/categories", base), {
             method: "POST",
@@ -4731,6 +5619,403 @@ KUUPÄEV: 02.10.2026`;
           ["categories"],
         );
         assert.equal(transportReply.status, 403);
+        const apiCall = async (path: string) => {
+          const url = new URL(`/api/${path}`, base);
+          const response = await handleMcpApi(
+            new NextRequest(url),
+            url.pathname.slice(5).split("/"),
+            "integration-test",
+          );
+          assert.equal(response.status, 200);
+          return response.json();
+        };
+        const review = async (month: string) =>
+          (
+            await apiCall(
+              `review/transactions?from=${month}-01&to=${month}-31&currency=EUR`,
+            )
+          ).ids;
+        const byReference = async (ref: string) =>
+          (
+            await query(
+              "SELECT id FROM transactions WHERE source_reference=$1",
+              [ref],
+            )
+          )[0].id as string;
+        const receiptFixture = async (
+          key: string,
+          amount: number,
+          status: string,
+        ) =>
+          (
+            await query(
+              `INSERT INTO receipts(file_hash,filename,content_type,storage_path,merchant,total,currency,status)
+             VALUES($1,$1,'text/plain','synthetic','Synthetic receipt',$2,'EUR',$3) RETURNING id`,
+              [key, amount, status],
+            )
+          )[0].id as string;
+
+        await check(
+          "coverage, outstanding filters and Review agree on receipt completeness",
+          async () => {
+            const prefix = "coverage-api-";
+            const names = [
+              "partial",
+              "multiple",
+              "invalid",
+              "exempt",
+              "pending",
+            ];
+            await importBankTransactions(
+              account.id,
+              names.map((name) => ({
+                ...bank(prefix + name, "10.00", `Synthetic coverage ${name}`),
+                booking_date: "2032-01-15",
+                status: name === "pending" ? "PDNG" : "BOOK",
+              })),
+            );
+            const [partial, multiple, invalid, exempt, pending] =
+              await Promise.all(
+                names.map((name) => byReference(prefix + name)),
+              );
+            await query(
+              "UPDATE transactions SET receipt_not_required=true WHERE id=$1",
+              [exempt],
+            );
+            await query(
+              "UPDATE allocations SET category_id='groceries' WHERE transaction_id=ANY($1::uuid[])",
+              [[partial, multiple, invalid, exempt, pending]],
+            );
+            for (const [id, label, amount, status] of [
+              [partial, "partial", 300, "matched"],
+              [multiple, "multiple-first", 300, "matched"],
+              [multiple, "multiple-second", 700, "matched"],
+              [invalid, "invalid-first", 800, "matched"],
+              [invalid, "invalid-second", 200, "review"],
+              [exempt, "exempt", 300, "matched"],
+              [pending, "pending", 300, "matched"],
+            ] as const) {
+              const receipt = await receiptFixture(
+                prefix + label,
+                amount,
+                status,
+              );
+              await query(
+                "INSERT INTO receipt_payments(receipt_id,transaction_id,amount) VALUES($1,$2,$3)",
+                [receipt, id, amount],
+              );
+            }
+            const summary = await successful("get_overview", {
+              month: "2032-01",
+              currency: "EUR",
+            });
+            assert.equal(summary.receipt_required_count, 3);
+            assert.equal(summary.receipt_count, 1);
+            assert.equal(summary.receipt_partial_count, 1);
+            assert.equal(summary.receipt_invalid_count, 1);
+            assert.equal(summary.receipt_excluded_count, 1);
+            assert.equal(summary.receipt_pending_count, 1);
+            for (const [id, state] of [
+              [partial, "partial"],
+              [multiple, "complete"],
+              [invalid, "invalid"],
+              [exempt, "exempt"],
+              [pending, "pending"],
+            ]) {
+              assert.equal(
+                (await successful("get_transaction", { id }))
+                  .receipt_completeness,
+                state,
+              );
+            }
+            const outstanding = () =>
+              apiCall(
+                "transactions?month=2032-01&currency=EUR&receipt=missing",
+              );
+            assert.deepEqual(
+              new Set(
+                (await outstanding()).rows.map((row: { id: string }) => row.id),
+              ),
+              new Set([partial, invalid]),
+            );
+            assert.deepEqual(
+              new Set(await review("2032-01")),
+              new Set([partial, invalid]),
+            );
+            await successful("set_review_settings", {
+              body: { receiptReviewRequired: false },
+            });
+            try {
+              assert.deepEqual(await review("2032-01"), []);
+              assert.equal((await outstanding()).count, 2);
+            } finally {
+              await successful("set_review_settings", {
+                body: { receiptReviewRequired: true },
+              });
+            }
+          },
+        );
+
+        await check(
+          "income review requires confirmation and only groups reliable sender matches",
+          async () => {
+            const reviewCount = async () =>
+              (await apiCall("state")).review.transactions;
+            const baseline = await reviewCount();
+            const [hidden] = await query(
+              "INSERT INTO accounts(identification_hash,name,currency) VALUES('income-review-hidden','Synthetic second account','EUR') RETURNING id",
+            );
+            const [group] = await query(
+              "INSERT INTO merchants(name) VALUES('Synthetic alias group') RETURNING id",
+            );
+            await query(
+              "INSERT INTO merchant_aliases(alias_key,alias,merchant_id) SELECT merchant_key(alias),alias,$1 FROM unnest(ARRAY['Synthetic Sender','Synthetic Sender Alias','Synthetic Namesake']) alias",
+              [group.id],
+            );
+            const senderIban = "EE001234567890123456";
+            const credit = (
+              ref: string,
+              merchant: string,
+              iban?: string,
+              date = "2032-03-15",
+            ) => ({
+              ...bank(`income-review-${ref}`, "80.00", merchant, "EUR", "CRDT"),
+              booking_date: date,
+              ...(iban ? { debtor_account: { iban } } : {}),
+            });
+            const first = credit("first", "Synthetic Sender", senderIban);
+            const second = credit(
+              "second",
+              "Synthetic Sender Alias",
+              senderIban.toLowerCase(),
+              "2032-03-16",
+            );
+            const namesake = credit(
+              "namesake",
+              "Synthetic Namesake",
+              "EE004444444444444444",
+            );
+            const generic = {
+              ...credit("generic", ""),
+              debtor: undefined,
+              creditor: undefined,
+            };
+            await importBankTransactions(account.id, [
+              first,
+              second,
+              namesake,
+              generic,
+              { ...generic, entry_reference: "income-review-generic-peer" },
+            ]);
+            await importBankTransactions(account.id, [first, second]);
+            await importBankTransactions(hidden.id, [
+              credit("hidden", "Synthetic Sender", senderIban),
+            ]);
+            const ids = await Promise.all(
+              [
+                "first",
+                "second",
+                "namesake",
+                "generic",
+                "generic-peer",
+                "hidden",
+              ].map((ref) => byReference(`income-review-${ref}`)),
+            );
+            const [
+              firstId,
+              secondId,
+              namesakeId,
+              genericId,
+              genericPeerId,
+              hiddenId,
+            ] = ids;
+            assert.deepEqual(new Set(await review("2032-03")), new Set(ids));
+            assert.equal(await reviewCount(), baseline + 6);
+            await successful("confirm_income", { id: hiddenId });
+            assert.deepEqual(
+              new Set(await review("2032-03")),
+              new Set([namesakeId, genericId, genericPeerId]),
+            );
+            await query("UPDATE accounts SET ignored=true WHERE id=$1", [
+              hidden.id,
+            ]);
+            assert.deepEqual(
+              new Set(await review("2032-03")),
+              new Set(ids.slice(0, -1)),
+            );
+            assert.equal(await reviewCount(), baseline + 5);
+            await successful("update_transaction", {
+              id: namesakeId,
+              body: { kind: "income" },
+            });
+            assert.ok((await review("2032-03")).includes(namesakeId));
+            assert.equal(
+              (await call("confirm_income", { id: hiddenId })).isError,
+              true,
+            );
+            assert.equal(
+              (await successful("get_transaction", { id: firstId }))
+                .income_review_group_size,
+              2,
+            );
+            await successful("confirm_income", { id: genericId });
+            await successful("confirm_income", { id: firstId });
+            assert.deepEqual(
+              new Set(await review("2032-03")),
+              new Set([namesakeId, genericPeerId]),
+            );
+            assert.equal(await reviewCount(), baseline + 2);
+            await importBankTransactions(account.id, [
+              credit("later", "Synthetic Sender Alias", senderIban),
+            ]);
+            assert.deepEqual(
+              new Set(await review("2032-03")),
+              new Set([namesakeId, genericPeerId]),
+            );
+            await successful("update_transaction", {
+              id: firstId,
+              body: { kind: "transfer" },
+            });
+            assert.deepEqual(
+              new Set(await review("2032-03")),
+              new Set([
+                secondId,
+                namesakeId,
+                genericPeerId,
+                await byReference("income-review-later"),
+              ]),
+            );
+          },
+        );
+
+        await check(
+          "note-only MCP updates preserve automatic provenance and manual splits",
+          async () => {
+            const original = {
+              ...bank(
+                "note-only-auto",
+                "10.00",
+                "Rimi Synthetic note merchant",
+              ),
+              booking_date: "2032-04-15",
+            };
+            await importBankTransactions(account.id, [original]);
+            const id = await byReference("note-only-auto");
+            const before = await successful("get_transaction", { id });
+            assert.ok(Array.isArray(before.allocations));
+            assert.equal(before.allocations[0].category_id, "groceries");
+            assert.equal(before.allocations[0].source, "merchant");
+            await successful("set_transaction_note", {
+              id,
+              body: { note: "Keep on reimport" },
+            });
+            const noted = await successful("get_transaction", { id });
+            assert.equal(noted.kind, before.kind);
+            assert.equal(noted.manual, false);
+            assert.deepEqual(noted.allocations, before.allocations);
+            const { historicalMerchantCategory } =
+              await import("../src/server/merchant-history");
+            assert.equal(
+              await historicalMerchantCategory(
+                {
+                  id: randomUUID(),
+                  merchant: "Rimi Synthetic note merchant",
+                  kind: "expense",
+                  currency: "EUR",
+                },
+                pool,
+              ),
+              undefined,
+            );
+            const receipt = await receiptFixture(
+              "note-only-receipt",
+              1000,
+              "ready",
+            );
+            await query(
+              "INSERT INTO receipt_items(receipt_id,position,description,amount,category_id) VALUES($1,1,'Synthetic item',1000,'groceries')",
+              [receipt],
+            );
+            await successful("link_receipt", {
+              id: receipt,
+              body: { transactionId: id, amount: "10.00" },
+            });
+            await importBankTransactions(account.id, [original]);
+            const linked = await successful("get_transaction", { id });
+            assert.equal(linked.note, "Keep on reimport");
+            assert.equal(linked.manual, false);
+            assert.ok(Array.isArray(linked.allocations));
+            assert.equal(linked.allocations[0].source, "receipt");
+            await successful("update_transaction", {
+              id,
+              body: {
+                kind: "expense",
+                allocations: [
+                  { category_id: "groceries", amount: "6.00" },
+                  { category_id: "household", amount: "4.00" },
+                ],
+              },
+            });
+            const split = await successful("get_transaction", { id });
+            assert.equal(split.note, "Keep on reimport");
+            assert.equal(split.manual, true);
+            await successful("set_transaction_note", {
+              id,
+              body: { note: "" },
+            });
+            await importBankTransactions(account.id, [original]);
+            const manual = await successful("get_transaction", { id });
+            assert.equal(manual.note, "");
+            assert.equal(manual.kind, "expense");
+            assert.equal(manual.manual, true);
+            assert.deepEqual(manual.allocations, split.allocations);
+
+            const pending = {
+              ...original,
+              entry_reference: "note-only-pending",
+              booking_date: "2032-04-20",
+              status: "PDNG",
+            };
+            await importBankTransactions(account.id, [pending]);
+            await successful("set_transaction_note", {
+              id: await byReference("note-only-pending"),
+              body: { note: "Keep on settlement" },
+            });
+            await importBankTransactions(account.id, [
+              {
+                ...pending,
+                entry_reference: "note-only-settled",
+                booking_date: "2032-04-21",
+                status: "BOOK",
+              },
+            ]);
+            const settled = await successful("get_transaction", {
+              id: await byReference("note-only-settled"),
+            });
+            assert.equal(settled.note, "Keep on settlement");
+            assert.equal(settled.manual, false);
+          },
+        );
+
+        const period = { month: "2031-02", currency: "JPY" };
+        const planning = await successful("get_spending_plan", period);
+        assert.ok(planning.plan && typeof planning.plan === "object");
+        const planDraft = {
+          ...period,
+          plan: { ...planning.plan, income: 10000 },
+          revisions: planning.revisions,
+        };
+        await successful("save_spending_plan", { body: planDraft });
+        const stalePlan = await call("save_spending_plan", {
+          body: { ...planDraft, plan: { ...planDraft.plan, income: 12000 } },
+        });
+        assert.equal(stalePlan.isError, true);
+        assert.equal(stalePlan.structuredContent?.status, 409);
+        const latestPlan = await successful("get_spending_plan", period);
+        assert.deepEqual(latestPlan.plan, planDraft.plan);
+        await query("DELETE FROM settings WHERE key=$1", [
+          "spending-plan:JPY:2031-02",
+        ]);
 
         const body = {
           merchant: "MCP test cash shop",
@@ -4803,8 +6088,154 @@ KUUPÄEV: 02.10.2026`;
         });
         assert.equal(exported.structuredContent?.mimeType, "text/csv");
         assert.ok(exported.content[0].type === "resource");
+        const exportSchema = tools.find((tool) => tool.name === "export_csv")
+          ?.inputSchema.properties;
+        assert.ok(exportSchema?.retailer);
+        assert.equal(exportSchema?.page, undefined);
+        assert.equal(exportSchema?.limit, undefined);
+
+        const csv = async (args: Record<string, unknown>) => {
+          const result = await call("export_csv", args);
+          assert.equal(
+            result.isError,
+            undefined,
+            JSON.stringify(result.content),
+          );
+          const [content] = result.content;
+          assert.equal(content.type, "resource");
+          assert.ok(content.type === "resource" && "text" in content.resource);
+          return content.resource.text.split("\r\n").slice(1);
+        };
+        const itemsArgs = {
+          from: "2026-05-01",
+          to: "2026-05-31",
+          currency: "NOK",
+          category: "groceries",
+          search: "Boundary Tea",
+        };
+        const receipts = await query(
+          `INSERT INTO receipts(file_hash,filename,content_type,storage_path,merchant,purchased_at,currency,total,status)
+          SELECT 'export-test-'||d,d||'.txt','text/plain','synthetic','Market',d::date,'NOK',total,status
+          FROM (VALUES ('2026-04-30',100,'ready'),('2026-05-01',300,'ready'),
+            ('2026-05-31',900,'ready'),('2026-06-01',100,'ready')) x(d,total,status)
+          RETURNING id,purchased_at`,
+        );
+        for (const receipt of receipts) {
+          await query(
+            `INSERT INTO receipt_items(receipt_id,position,description,quantity,unit,amount,category_id)
+            VALUES($1,1,'Boundary Tea','1','pcs',100,'groceries'),($1,2,'Boundary Tea box','1','pcs',200,'household')`,
+            [receipt.id],
+          );
+        }
+        const { productAnalytics } =
+          await import("../src/server/product-analytics");
+        const product = await productAnalytics(
+          new URLSearchParams({ ...itemsArgs, product: "Boundary Tea" }),
+        );
+        assert.equal(product.totalItems, 2);
+        assert.equal(product.totalSpend, 200);
+        assert.deepEqual(
+          product.detail?.history.map((row) => [
+            row.purchased_at,
+            row.priceStatus,
+          ]),
+          [
+            ["2026-05-01", "observed"],
+            ["2026-05-31", "unvalidated"],
+          ],
+        );
+        assert.equal(product.detail?.summary.priceObservations, 1);
+        const itemRows = await csv({ type: "items", ...itemsArgs });
+        assert.deepEqual(
+          itemRows.map((row) => row.split(",")[0]),
+          ['"2026-05-01"', '"2026-05-31"'],
+        );
+        assert.deepEqual(
+          itemRows.map((row) => row.split(",")[3]),
+          ['"Boundary Tea"', '"Boundary Tea"'],
+        );
+        for (const args of [
+          { type: "items", review: true },
+          { type: "items", page: 1 },
+          { type: "allocations", status: "PDNG" },
+        ])
+          assert.equal((await call("export_csv", args)).isError, true);
+
+        const { receiptReviewRequired, saveReceiptReviewRequired } =
+          await import("../src/server/transaction-review");
+        const previousReview = await receiptReviewRequired();
+        const [exportAccount] = await query(
+          `INSERT INTO accounts(identification_hash,name,currency) VALUES('export-fixture','Export fixture','NOK') RETURNING id`,
+        );
+        try {
+          const records = await query(
+            `INSERT INTO transactions(account_id,source_key,amount,kind,status,booked_at,merchant,currency)
+            VALUES($1,'export-split',-1000,'expense','BOOK','2026-05-01','Export split','NOK'),
+                  ($1,'export-uncategorized',-600,'expense','BOOK','2026-05-31','Needs category','NOK'),
+                  ($1,'export-outside',-200,'expense','BOOK','2026-06-01','Outside range','NOK')
+            RETURNING id,source_key`,
+            [exportAccount.id],
+          );
+          const split = records.find(
+            (row) => row.source_key === "export-split",
+          );
+          await query(
+            `INSERT INTO allocations VALUES($1,'groceries',700,'manual'),($1,'gifts',300,'manual')`,
+            [split?.id],
+          );
+          await saveReceiptReviewRequired(false);
+          const range = {
+            account: exportAccount.id,
+            currency: "NOK",
+            from: "2026-05-01",
+            to: "2026-05-31",
+          };
+          const expected = await successful("list_transactions", {
+            ...range,
+            review: true,
+          });
+          const reviewRows = await csv({ ...range, review: true });
+          assert.equal(expected.count, 1);
+          assert.deepEqual(
+            reviewRows.map((row) => row.split(",")[1]),
+            ['"Needs category"'],
+          );
+          const category = await successful("list_transactions", {
+            ...range,
+            kind: "spending",
+            category: "groceries",
+          });
+          const allocationRows = await csv({
+            type: "allocations",
+            ...range,
+            kind: "spending",
+            category: "groceries",
+          });
+          assert.equal(category.categoryTotal, 700);
+          assert.equal(allocationRows.length, 1);
+          assert.match(allocationRows[0], /"7.00","Groceries"/);
+          const remainder = await csv({
+            type: "allocations",
+            ...range,
+            category: "uncategorized",
+          });
+          assert.equal(remainder.length, 1);
+          assert.match(remainder[0], /"6.00","Uncategorized"/);
+        } finally {
+          await saveReceiptReviewRequired(previousReview);
+          await query(
+            "DELETE FROM receipts WHERE file_hash LIKE 'export-test-%'",
+          );
+          await query("DELETE FROM transactions WHERE account_id=$1", [
+            exportAccount.id,
+          ]);
+          await query("DELETE FROM accounts WHERE id=$1", [exportAccount.id]);
+        }
       } finally {
         if (ownerSeeded) await query("DELETE FROM owner WHERE id=1");
+        await query(
+          "DELETE FROM settings WHERE key IN ('spending-plan:NZD:2028-01','annual-goals:NZD:2028')",
+        );
         await client.close();
         config.mcpWriteToken = previousWriteToken;
       }
@@ -4936,6 +6367,386 @@ KUUPÄEV: 02.10.2026`;
         )[0].status,
         "SUPERSEDED",
       );
+    },
+  );
+  await check(
+    "overlapping bank revisions preserve bookings, receipt links, manual splits and journals",
+    async () => {
+      const [wallet] = await query(
+        "INSERT INTO accounts(identification_hash,name,currency) VALUES('revision-fixture','Revision fixture','CHF') RETURNING id",
+      );
+      const booked = {
+        ...bank("overlap-a", "10.00", "Revision shop", "CHF"),
+        booking_date: "2028-08-03",
+      };
+      const hold = {
+        ...booked,
+        status: "HOLD",
+        transaction_amount: { amount: "12.00", currency: "CHF" },
+      };
+      const second = (row: BankTransaction) => ({
+        ...row,
+        entry_reference: "overlap-b",
+      });
+      const third = (row: BankTransaction) => ({
+        ...row,
+        entry_reference: "overlap-c",
+      });
+      const load = async (id: string) => {
+        const [row] = await query(
+          "SELECT * FROM transactions WHERE account_id=$1 AND source_key=$2",
+          [wallet.id, `ref:${id}`],
+        );
+        return row;
+      };
+      await importBankTransactions(wallet.id, [
+        hold,
+        booked,
+        second(booked),
+        second(hold),
+        third(hold),
+      ]);
+      assert.equal((await load("overlap-c")).status, "PDNG");
+      await importBankTransactions(wallet.id, [
+        third(booked),
+        hold,
+        second(hold),
+      ]);
+      for (const id of ["overlap-a", "overlap-b", "overlap-c"]) {
+        const transaction = await load(id);
+        assert.equal(transaction.status, "BOOK");
+        assert.equal(transaction.amount, -1000);
+      }
+
+      // Older versions could leave an audited booking downgraded to pending.
+      await query("UPDATE transactions SET status='PDNG' WHERE id=$1", [
+        (await load("overlap-c")).id,
+      ]);
+      await importBankTransactions(wallet.id, [third(booked)]);
+      assert.equal((await load("overlap-c")).status, "BOOK");
+
+      const entry = await load("overlap-a");
+      const receipts = await query(
+        `INSERT INTO receipts(file_hash,filename,content_type,storage_path,currency,total,status)
+         VALUES('revision-one','revision.txt','text/plain','revision-one','CHF',200,'ready'),
+         ('revision-two','revision.txt','text/plain','revision-two','CHF',300,'ready') RETURNING id`,
+      );
+      await transaction(async (db) => {
+        await linkReceipt(receipts[0].id, entry.id, 200, false, db);
+        await linkReceipt(receipts[1].id, entry.id, 300, false, db);
+        await db.query(
+          "UPDATE transactions SET manual=true,note='Owner split' WHERE id=$1",
+          [entry.id],
+        );
+        await db.query("DELETE FROM allocations WHERE transaction_id=$1", [
+          entry.id,
+        ]);
+        await db.query(
+          "INSERT INTO allocations VALUES($1,'groceries',700,'manual'),($1,'household',300,'manual')",
+          [entry.id],
+        );
+      });
+      const corrected = {
+        ...booked,
+        transaction_amount: { amount: "8.00", currency: "CHF" },
+      };
+      await importBankTransactions(wallet.id, [corrected]);
+      for (const bad of [
+        { ...booked, transaction_amount: { amount: "4.00", currency: "CHF" } },
+        { ...booked, transaction_amount: { amount: "8.00", currency: "USD" } },
+        { ...corrected, credit_debit_indicator: "CRDT" as const },
+      ]) {
+        for (const records of [
+          [bad, booked, hold],
+          [hold, booked, bad],
+        ]) {
+          await importBankTransactions(wallet.id, records);
+          const retained = await load("overlap-a");
+          assert.equal(retained.amount, -800);
+          assert.equal(retained.currency, "CHF");
+          assert.equal(retained.note, "Owner split");
+          assert.ok(retained.bank_revision_conflict);
+        }
+      }
+      await importBankTransactions(wallet.id, [
+        { ...booked, transaction_id: "changed-on-overlap" },
+      ]);
+      assert.equal((await load("overlap-a")).amount, -800);
+      assert.ok((await load("overlap-a")).bank_revision_conflict);
+      const { transactionReviewQueue } =
+        await import("../src/server/transaction-review");
+      const review = await transactionReviewQueue(
+        new URLSearchParams({
+          from: "2028-08-01",
+          to: "2028-08-31",
+          currency: "CHF",
+        }),
+      );
+      assert.ok(review.ids.includes(entry.id));
+      assert.deepEqual(
+        (
+          await query(
+            "SELECT amount FROM receipt_payments WHERE transaction_id=$1 ORDER BY amount",
+            [entry.id],
+          )
+        ).map((row) => row.amount),
+        [200, 300],
+      );
+      assert.deepEqual(
+        (
+          await query(
+            "SELECT amount FROM allocations WHERE transaction_id=$1 ORDER BY category_id",
+            [entry.id],
+          )
+        ).map((row) => row.amount),
+        [560, 240],
+      );
+      const report = await overview("2028-08", "CHF");
+      assert.equal(report.spending, 2800);
+      const journals = await query(
+        `SELECT j.transaction_id, sum(p.amount)::bigint AS balance, sum(p.debit)::bigint AS debits
+         FROM journal_entries j JOIN transactions t ON t.id=j.transaction_id
+         JOIN journal_postings p ON p.entry_id=j.id WHERE t.account_id=$1 GROUP BY j.transaction_id`,
+        [wallet.id],
+      );
+      assert.equal(journals.length, 3);
+      assert.ok(journals.every((row) => row.balance === 0));
+      assert.equal(
+        journals.reduce((sum, row) => sum + row.debits, 0),
+        report.spending,
+      );
+
+      const resolved = {
+        ...corrected,
+        transaction_amount: { amount: "6.00", currency: "CHF" },
+      };
+      await importBankTransactions(wallet.id, [resolved, hold]);
+      assert.equal((await load("overlap-a")).amount, -600);
+      assert.equal((await load("overlap-a")).bank_revision_conflict, null);
+    },
+  );
+  await check(
+    "zero, partial and complete bank renewal disclose wallet coverage and preserve sync history",
+    async () => {
+      const originalFetch = globalThis.fetch;
+      const { financialOverview, saveSpendingPlan } =
+        await import("../src/server/spending-plan");
+      const { emptyPlan } = await import("../src/lib/spending-plan");
+      const [connection] = await query(
+        `INSERT INTO bank_connections(bank_name,country,session_cipher,valid_until,last_sync_at)
+         VALUES('Renewal fixture','DK','old',now()+interval '30 days','2026-03-16') RETURNING id,last_sync_at`,
+      );
+      const wallets = await query(
+        `INSERT INTO accounts(connection_id,identification_hash,provider_uid,name,currency,ignored,last_sync_at)
+         VALUES($1,'renewal-a:DKK','old-a','Wallet A','DKK',false,'2026-03-15'),
+         ($1,'renewal-b:DKK','old-b','Wallet B','DKK',false,'2026-03-15'),
+         ($1,'renewal-c:DKK','old-c','Wallet C','DKK',true,'2026-03-15') RETURNING id,last_sync_at`,
+        [connection.id],
+      );
+      const today = new Intl.DateTimeFormat("sv-SE", {
+        timeZone: config.timeZone,
+      }).format(new Date());
+      const month = today.slice(0, 7);
+      const booked = {
+        balance_type: "CLBD",
+        balance_amount: { amount: "100.00", currency: "DKK" },
+      };
+      const available = {
+        balance_type: "ITAV",
+        balance_amount: { amount: "80.00", currency: "DKK" },
+      };
+      let returned: string[] = [];
+      let balanceMode: "booked" | "available" | "failure" = "booked";
+      const paths: string[] = [];
+      globalThis.fetch = async (input) => {
+        const url = new URL(String(input));
+        assert.equal(url.hostname, "api.enablebanking.com");
+        paths.push(url.pathname);
+        if (url.pathname === "/sessions")
+          return Response.json({
+            session_id: "renewal-fixture-session",
+            accounts: returned.map((wallet) => ({
+              uid: `fresh-${wallet}`,
+              identification_hash: `renewal-${wallet}`,
+              currency: "DKK",
+              name: `Wallet ${wallet.toUpperCase()}`,
+            })),
+          });
+        if (url.pathname.endsWith("/transactions")) {
+          if (!url.pathname.includes("fresh-a"))
+            return Response.json({ transactions: [] });
+          const booking = {
+            ...bank("renewal-booked", "1.00", "Booked shop", "DKK"),
+            booking_date: today,
+          };
+          const duplicateHold = {
+            ...booking,
+            status: "HOLD",
+            transaction_amount: { amount: "2.00", currency: "DKK" },
+          };
+          const secondPage = url.searchParams.has("continuation_key");
+          const holdsFirst = balanceMode === "booked";
+          return secondPage
+            ? Response.json({
+                transactions: [holdsFirst ? booking : duplicateHold],
+              })
+            : Response.json({
+                transactions: [
+                  {
+                    ...bank("renewal-hold", "20.00", "Pending shop", "DKK"),
+                    status: "HOLD",
+                    booking_date: today,
+                  },
+                  holdsFirst ? duplicateHold : booking,
+                ],
+                continuation_key: "overlap-fixture",
+              });
+        }
+        assert.ok(url.pathname.endsWith("/balances"));
+        if (url.pathname.includes("fresh-b"))
+          return Response.json({
+            balances: [
+              {
+                balance_type: "CLBD",
+                balance_amount: { amount: "50.00", currency: "DKK" },
+              },
+            ],
+          });
+        if (balanceMode === "failure")
+          return Response.json({ error: "TEMPORARY" }, { status: 502 });
+        return Response.json({
+          balances:
+            balanceMode === "booked" ? [available, booked] : [available],
+        });
+      };
+      const renew = async (accounts: string[]) => {
+        returned = accounts;
+        const state = randomUUID();
+        await query(
+          `INSERT INTO bank_states(state_hash,session_hash,bank,valid_until,expires_at)
+           VALUES($1,'renewal-owner',$2,now()+interval '30 days',now()+interval '20 minutes')`,
+          [
+            digest(state),
+            JSON.stringify({ name: "Renewal fixture", country: "DK" }),
+          ],
+        );
+        assert.equal(
+          await completeBankAuthorization(
+            state,
+            "fixture-code",
+            "renewal-owner",
+          ),
+          connection.id,
+        );
+      };
+      const connectionState = async () =>
+        (
+          await query(
+            "SELECT last_sync_at,last_error FROM bank_connections WHERE id=$1",
+            [connection.id],
+          )
+        )[0];
+      const accountState = async (id: string) =>
+        (
+          await query(
+            "SELECT provider_uid,last_sync_at,balance_refreshed_at,balance_error FROM accounts WHERE id=$1",
+            [id],
+          )
+        )[0];
+      try {
+        await renew([]);
+        await syncBank(connection.id);
+        assert.match(
+          (await connectionState()).last_error,
+          /No linked accounts/,
+        );
+        assert.deepEqual(
+          (await connectionState()).last_sync_at,
+          connection.last_sync_at,
+        );
+        assert.deepEqual(paths, ["/sessions"]);
+
+        await renew(["a"]);
+        await syncBank(connection.id);
+        assert.match(
+          (await connectionState()).last_error,
+          /1 previously linked wallet is missing/,
+        );
+        assert.deepEqual(
+          (await connectionState()).last_sync_at,
+          connection.last_sync_at,
+        );
+        assert.equal((await accountState(wallets[1].id)).provider_uid, null);
+        assert.deepEqual(
+          (await accountState(wallets[1].id)).last_sync_at,
+          wallets[1].last_sync_at,
+        );
+        const partial = await financialOverview(month, "DKK");
+        assert.equal(partial.bankCash?.inactive, 1);
+        assert.equal(partial.outlook.cashBeforePayday, 8000);
+        const successfulBalance = await accountState(wallets[0].id);
+        assert.ok(successfulBalance.balance_refreshed_at);
+
+        balanceMode = "failure";
+        await query(
+          "DELETE FROM transactions WHERE account_id=$1 AND source_key='ref:renewal-booked'",
+          [wallets[0].id],
+        );
+        await syncBank(connection.id);
+        const failed = await accountState(wallets[0].id);
+        assert.ok(failed.last_sync_at > successfulBalance.last_sync_at);
+        assert.deepEqual(
+          failed.balance_refreshed_at,
+          successfulBalance.balance_refreshed_at,
+        );
+        assert.match(failed.balance_error, /temporarily unavailable/);
+        assert.equal((await overview(month, "DKK")).spending, 100);
+        const missing = await financialOverview(month, "DKK");
+        assert.equal(missing.bankCash?.missing, 1);
+        assert.equal(missing.outlook.cashBeforePayday, null);
+
+        balanceMode = "available";
+        await renew(["a", "b", "c"]);
+        await syncBank(connection.id);
+        assert.equal((await connectionState()).last_error, null);
+        assert.ok(
+          (await connectionState()).last_sync_at > connection.last_sync_at,
+        );
+        assert.ok(
+          (await accountState(wallets[1].id)).last_sync_at >
+            wallets[1].last_sync_at,
+        );
+        assert.ok(paths.every((path) => !path.includes("fresh-c")));
+        const complete = await financialOverview(month, "DKK");
+        assert.equal(complete.bankCash?.available, 1);
+        assert.equal(complete.outlook.cashBeforePayday, 13000);
+        await renew(["a", "c"]);
+        await syncBank(connection.id);
+        const removed = await financialOverview(month, "DKK");
+        assert.equal(removed.bankCash?.inactive, 1);
+        assert.equal(removed.outlook.cashBeforePayday, 8000);
+        await query(
+          "UPDATE bank_connections SET status='disconnected' WHERE id=$1",
+          [connection.id],
+        );
+        const disconnected = await financialOverview(month, "DKK");
+        assert.equal(disconnected.bankCash?.inactive, 2);
+        assert.equal(disconnected.outlook.cashBeforePayday, null);
+        await saveSpendingPlan(
+          month,
+          "DKK",
+          {
+            ...emptyPlan(),
+            cashBalance: 12000,
+          },
+          disconnected.revisions,
+        );
+        const manual = await financialOverview(month, "DKK");
+        assert.equal(manual.cashBalanceSource, "manual");
+        assert.equal(manual.outlook.cashBeforePayday, 10000);
+      } finally {
+        globalThis.fetch = originalFetch;
+      }
     },
   );
   console.log(`${checks} integration checks passed in isolated databases.`);

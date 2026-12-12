@@ -50,12 +50,21 @@ const transactionKind = z.enum([
   "pension",
 ]);
 
-export const transactionQuery = {
-  ...reportFilters,
+const transactionExportQuery = {
+  currency,
+  ...dateRange,
+  search,
   month,
   account: id.optional().describe("Account ID from get_app_state."),
   category: identifier.optional(),
-  kind: transactionKind.optional(),
+  kind: z
+    .union([transactionKind, z.literal("spending")])
+    .optional()
+    .describe("Spending matches expenses and refunds."),
+  merchantGroup: z
+    .string()
+    .optional()
+    .describe("Exact displayed merchant group, including aliases."),
   status: z
     .enum(["BOOK", "PDNG"])
     .optional()
@@ -66,8 +75,18 @@ export const transactionQuery = {
   maximum: moneyInput
     .optional()
     .describe("Maximum absolute amount in major units."),
-  receipt: z.enum(["missing", "not_required", "linked"]).optional(),
+  receipt: z
+    .enum(["missing", "not_required", "linked"])
+    .optional()
+    .describe(
+      "Missing includes booked payments with absent, partial, or invalid required receipts.",
+    ),
   review: z.boolean().optional(),
+};
+
+export const transactionQuery = {
+  ...transactionExportQuery,
+  page,
   limit: z.number().int().min(1).max(100).optional(),
 };
 
@@ -147,13 +166,13 @@ const operations = [
   read(
     "get_spending_plan",
     "spending-plan",
-    "Get the editable spending plan for a month and currency.",
+    "Get the editable spending plan and both revisions for a month and currency.",
     planPeriod,
   ),
   write(
     "save_spending_plan",
     "spending-plan",
-    "Save the full plan for a month and currency. Start with get_spending_plan. Plan amounts use integer minor units.",
+    "Save the full plan for a month and currency using both revisions from get_spending_plan. If the save returns status 409, keep your draft, fetch the current plan, and reconcile before retrying. Plan amounts use integer minor units. Set dueMonth (YYYY-MM) for quarterly and yearly bills. Use get_financial_overview to find bill payment IDs to confirm or reject.",
     apiInputs.spendingPlan.extend({ plan: spendingPlanSchema }),
   ),
   read(
@@ -199,8 +218,19 @@ const operations = [
   write(
     "update_transaction",
     "transactions/:id",
-    "Classify a transaction, split its categories, edit its note, or apply a classification to similar transactions.",
+    "Replace a transaction's classification or category split, or apply a classification to similar transactions. Omit note to preserve it. For a note-only edit use set_transaction_note.",
     apiInputs.transactionUpdate,
+  ),
+  write(
+    "set_transaction_note",
+    "transactions/:id/note",
+    "Save or clear a personal note while preserving the payment type and category allocations.",
+    apiInputs.transactionNote,
+  ),
+  write(
+    "confirm_income",
+    "transactions/:id/confirm-income",
+    "Confirm a booked bank payment as income, including other income payments from the same bank-supplied sender when identifiable.",
   ),
   remove(
     "delete_cash_transaction",
@@ -398,9 +428,10 @@ const operations = [
   read(
     "export_csv",
     "export",
-    "Export transactions, category allocations, or receipt items as a CSV file.",
+    "Download all matching rows as CSV, without pagination. Expenses use transaction filters. Allocations use booked transactions and export only the requested category share of a split. Items accept only currency, month, inclusive from/to by purchase date, category, retailer and search across item descriptions or receipt merchants.",
     {
-      ...transactionQuery,
+      ...transactionExportQuery,
+      retailer: retailer.optional().describe("Item exports only."),
       type: z.enum(["expenses", "allocations", "items"]).optional(),
     },
   ),

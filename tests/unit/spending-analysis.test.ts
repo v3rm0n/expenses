@@ -1,6 +1,8 @@
 import { expect, it } from "vitest";
 import {
   analysisBreakdown,
+  monthlyCoverage,
+  completeCoverage,
   budgetHistorySummary,
   cumulativeCashFlow,
   earnSpendSummary,
@@ -54,6 +56,8 @@ function makeAnalysis(
     })),
     categories: [],
     merchants: [],
+    merchantTotals: [],
+    coverage: [],
     ...overrides,
   };
 }
@@ -145,6 +149,11 @@ it("keeps split purchases and refunds in the correct month, category and merchan
         amount: -900,
       },
     ],
+    merchantTotals: [
+      { month: "2026-05", merchant: "Market", amount: 1000, count: 2 },
+      { month: "2026-06", merchant: "Market", amount: -200, count: 1 },
+      { month: "2026-10", merchant: "Shop", amount: -900, count: 1 },
+    ],
     merchants: [
       {
         month: "2026-05",
@@ -182,7 +191,7 @@ it("keeps split purchases and refunds in the correct month, category and merchan
     ["gifts", -500],
   ]);
   expect(all.merchants).toEqual([
-    { merchant: "Market", amount: 800, count: 4 },
+    { merchant: "Market", amount: 800, count: 3 },
     { merchant: "Shop", amount: -900, count: 1 },
   ]);
   const filtered = analysisBreakdown(data, "2026-05", "groceries");
@@ -434,6 +443,10 @@ it("computes merchant profile with transaction counts, average purchase, and mon
       investment: 0,
       pension: 0,
     })),
+    merchantTotals: [
+      { month: "2026-05", merchant: "Corner Store", amount: 6000, count: 3 },
+      { month: "2026-07", merchant: "Corner Store", amount: 3000, count: 2 },
+    ],
     merchants: [
       {
         month: "2026-05",
@@ -462,12 +475,12 @@ it("computes merchant profile with transaction counts, average purchase, and mon
   expect(merchantProfile(data, "Corner Store")).toEqual({
     merchant: "Corner Store",
     totalSpend: 9000,
-    transactionCount: 6,
-    averagePurchase: 1500,
+    transactionCount: 5,
+    averagePurchase: 1800,
     activeMonths: 2,
     totalMonths: 3,
     monthly: [
-      { month: "2026-05", amount: 6000, count: 4 },
+      { month: "2026-05", amount: 6000, count: 3 },
       { month: "2026-06", amount: 0, count: 0 },
       { month: "2026-07", amount: 3000, count: 2 },
     ],
@@ -508,7 +521,7 @@ it("builds reconciling transaction drill-through URLs and supports 1-24 month pe
       category: "groceries",
     }),
   ).toBe(
-    "/transactions?from=2026-05-01&to=2026-10-31&currency=EUR&status=BOOK&category=groceries",
+    "/transactions?from=2026-05-01&to=2026-10-31&currency=EUR&status=BOOK&kind=spending&category=groceries",
   );
 
   expect(
@@ -521,7 +534,7 @@ it("builds reconciling transaction drill-through URLs and supports 1-24 month pe
       merchant: "Corner Store",
     }),
   ).toBe(
-    "/transactions?from=2026-06-01&to=2026-06-30&currency=EUR&status=BOOK&category=groceries&search=Corner+Store",
+    "/transactions?from=2026-06-01&to=2026-06-30&currency=EUR&status=BOOK&kind=spending&category=groceries&merchantGroup=Corner+Store",
   );
 
   expect(periodWindow("2026-06", 18)).toEqual({
@@ -534,4 +547,42 @@ it("builds reconciling transaction drill-through URLs and supports 1-24 month pe
   });
   expect(() => periodWindow("2026-06", 0)).toThrow(/1 to 24/);
   expect(() => periodWindow("2026-06", 25)).toThrow(/1 to 24/);
+});
+
+it("distinguishes partial imports, a covered month with zero spending, and a leap month in progress", () => {
+  const prior = monthlyCoverage(
+    ["2023-01", "2023-02", "2023-03"],
+    [{ from: "2023-02-01", to: "2023-03-19" }],
+    "2024-02-29",
+  );
+  expect(prior.map((month) => month.coveredDays)).toEqual([0, 28, 19]);
+  expect(completeCoverage(prior)).toBe(false);
+  const history = [{ from: "2024-01-01", to: "2024-03-01" }];
+  const current = monthlyCoverage(["2024-02"], history, "2024-02-29");
+  expect(current[0]).toMatchObject({
+    coveredDays: 28,
+    totalDays: 29,
+    to: "2024-02-29",
+  });
+  expect(completeCoverage(current)).toBe(false);
+  expect(
+    completeCoverage(monthlyCoverage(["2024-02"], history, "2024-03-01")),
+  ).toBe(true);
+  const spend = {
+    spending: 500,
+    income: 0,
+    netCashFlow: -500,
+    categories: [{ id: "gifts", amount: 500 }],
+  };
+  const zero = { spending: 0, income: 0, netCashFlow: 0, activeMonths: 0 };
+  expect(
+    yoyComparison(spend, { ...zero, comparable: completeCoverage([prior[0]]) })
+      .categories.size,
+  ).toBe(0);
+  expect(
+    yoyComparison(spend, {
+      ...zero,
+      comparable: completeCoverage([prior[1]]),
+    }).categories.get("gifts"),
+  ).toEqual({ current: 500, prior: 0, delta: 500, percent: null });
 });

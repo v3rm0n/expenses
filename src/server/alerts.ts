@@ -1,4 +1,7 @@
+import { monthInTimeZone } from "../lib/dates";
+import { randomUUID } from "node:crypto";
 import {
+  backupHealth,
   DEFAULT_ALERT_CATEGORIES,
   DEFAULT_BUDGET_THRESHOLD_PERCENT,
   evaluateAlerts,
@@ -6,17 +9,20 @@ import {
   maskWebhookUrl,
   selectAlertsToDispatch,
   validateWebhookUrl,
+  workerHealth,
   type AlertCategoriesConfig,
   type AlertConfigSummary,
   type BankConnectionHealth,
+  type BackupScheduleStatus,
   type BudgetUsageItem,
   type OperationalAlert,
   type SentAlertMap,
   type WebhookFormat,
 } from "../lib/alerts";
+import { getBackupSchedule } from "./backup";
 import { config } from "./config";
 import { decrypt, encrypt } from "./crypto";
-import { query, pool, type DB } from "./db";
+import { query, pool, transaction, type DB } from "./db";
 import { AppError } from "./errors";
 import { lidlStatus } from "./lidl";
 import { dateWindow } from "./reporting";
@@ -24,6 +30,7 @@ import { loadSpendingPlan } from "./spending-plan";
 
 const ALERTS_CONFIG_KEY = "alerts:config";
 const ALERTS_SENT_KEY = "alerts:sent";
+const ALERT_DISPATCH_LOCK_ID = 4317003;
 
 type AlertSecrets = {
   webhookUrl: string;
@@ -36,6 +43,7 @@ type StoredAlertConfig = {
   categories: AlertCategoriesConfig;
   budgetThresholdPercent: number;
   cipher: string | null;
+  deliveryId: string | null;
   webhookHost: string | null;
   webhookMasked: string | null;
   hasToken: boolean;
@@ -50,6 +58,7 @@ function defaultStoredConfig(): StoredAlertConfig {
     categories: { ...DEFAULT_ALERT_CATEGORIES },
     budgetThresholdPercent: DEFAULT_BUDGET_THRESHOLD_PERCENT,
     cipher: null,
+    deliveryId: null,
     webhookHost: null,
     webhookMasked: null,
     hasToken: false,
@@ -69,6 +78,7 @@ function normalizeStoredConfig(raw: unknown): StoredAlertConfig {
       consent: obj.categories?.consent ?? true,
       sync: obj.categories?.sync ?? true,
       worker: obj.categories?.worker ?? true,
+      backup: obj.categories?.backup ?? true,
       budget: obj.categories?.budget ?? true,
     },
     budgetThresholdPercent:
@@ -77,6 +87,7 @@ function normalizeStoredConfig(raw: unknown): StoredAlertConfig {
         ? Math.min(100, Math.max(50, Math.round(obj.budgetThresholdPercent)))
         : DEFAULT_BUDGET_THRESHOLD_PERCENT,
     cipher: typeof obj.cipher === "string" && obj.cipher ? obj.cipher : null,
+    deliveryId: typeof obj.deliveryId === "string" ? obj.deliveryId : null,
     webhookHost: typeof obj.webhookHost === "string" ? obj.webhookHost : null,
     webhookMasked:
       typeof obj.webhookMasked === "string" ? obj.webhookMasked : null,
@@ -104,9 +115,10 @@ function toSummary(stored: StoredAlertConfig): AlertConfigSummary {
 
 async function loadStoredAlertConfig(
   db: DB = pool,
+  forUpdate = false,
 ): Promise<StoredAlertConfig> {
   const [row] = await query<{ value: unknown }>(
-    "SELECT value FROM settings WHERE key=$1",
+    `SELECT value FROM settings WHERE key=$1${forUpdate ? " FOR UPDATE" : ""}`,
     [ALERTS_CONFIG_KEY],
     db,
   );
@@ -148,73 +160,90 @@ export async function saveAlertConfig(input: {
   token?: string;
   clearToken?: boolean;
   clearWebhook?: boolean;
-  categories: AlertCategoriesConfig;
+  categories: Omit<AlertCategoriesConfig, "backup"> & { backup?: boolean };
   budgetThresholdPercent: number;
 }): Promise<AlertConfigSummary> {
-  const existing = await loadStoredAlertConfig();
-  const prevSecrets = decryptSecrets(existing);
+  return transaction(async (db) => {
+    await query(
+      "INSERT INTO settings(key,value) VALUES($1,$2) ON CONFLICT(key) DO NOTHING",
+      [ALERTS_CONFIG_KEY, JSON.stringify(defaultStoredConfig())],
+      db,
+    );
+    const existing = await loadStoredAlertConfig(db, true);
+    const prevSecrets = decryptSecrets(existing);
 
-  let webhookUrl = prevSecrets.webhookUrl;
-  if (input.clearWebhook) {
-    webhookUrl = "";
-  } else if (input.webhookUrl && input.webhookUrl.trim()) {
-    try {
-      webhookUrl = validateWebhookUrl(input.webhookUrl).toString();
-    } catch (error) {
-      throw new AppError(
-        error instanceof Error ? error.message : "Enter a valid webhook URL.",
-      );
+    let webhookUrl = prevSecrets.webhookUrl;
+    if (input.clearWebhook) {
+      webhookUrl = "";
+    } else if (input.webhookUrl && input.webhookUrl.trim()) {
+      try {
+        webhookUrl = validateWebhookUrl(input.webhookUrl).toString();
+      } catch (error) {
+        throw new AppError(
+          error instanceof Error ? error.message : "Enter a valid webhook URL.",
+        );
+      }
     }
-  }
 
-  let token = prevSecrets.token;
-  if (input.clearToken || input.clearWebhook) {
-    token = "";
-  } else if (input.token && input.token.trim()) {
-    token = input.token.trim();
-  }
+    let token = prevSecrets.token;
+    if (input.clearToken || input.clearWebhook) {
+      token = "";
+    } else if (input.token && input.token.trim()) {
+      token = input.token.trim();
+    }
 
-  const enabled = input.clearWebhook ? false : input.enabled;
-  if (enabled && !webhookUrl) {
-    throw new AppError("Enter a webhook URL before enabling notifications.");
-  }
+    const enabled = input.clearWebhook ? false : input.enabled;
+    if (enabled && !webhookUrl) {
+      throw new AppError("Enter a webhook URL before enabling notifications.");
+    }
 
-  const masked = webhookUrl ? maskWebhookUrl(webhookUrl) : null;
-  const next: StoredAlertConfig = {
-    enabled,
-    format: input.format,
-    categories: {
-      consent: Boolean(input.categories.consent),
-      sync: Boolean(input.categories.sync),
-      worker: Boolean(input.categories.worker),
-      budget: Boolean(input.categories.budget),
-    },
-    budgetThresholdPercent: Math.min(
-      100,
-      Math.max(50, Math.round(input.budgetThresholdPercent)),
-    ),
-    cipher: webhookUrl || token ? encrypt({ webhookUrl, token }) : null,
-    webhookHost: masked?.host ?? null,
-    webhookMasked: masked?.masked ?? null,
-    hasToken: Boolean(token),
-    lastDispatchedAt: existing.lastDispatchedAt,
-    lastError: null,
-  };
+    const masked = webhookUrl ? maskWebhookUrl(webhookUrl) : null;
+    const secretsChanged =
+      webhookUrl !== prevSecrets.webhookUrl ||
+      token !== prevSecrets.token ||
+      (input.clearWebhook && Boolean(existing.cipher));
+    const destinationChanged =
+      secretsChanged || input.format !== existing.format;
+    const next: StoredAlertConfig = {
+      enabled,
+      format: input.format,
+      categories: {
+        consent: Boolean(input.categories.consent),
+        sync: Boolean(input.categories.sync),
+        worker: Boolean(input.categories.worker),
+        backup: input.categories.backup ?? existing.categories.backup,
+        budget: Boolean(input.categories.budget),
+      },
+      budgetThresholdPercent: Math.min(
+        100,
+        Math.max(50, Math.round(input.budgetThresholdPercent)),
+      ),
+      cipher: secretsChanged
+        ? webhookUrl || token
+          ? encrypt({ webhookUrl, token })
+          : null
+        : existing.cipher,
+      deliveryId:
+        destinationChanged || enabled !== existing.enabled
+          ? randomUUID()
+          : existing.deliveryId,
+      webhookHost: masked?.host ?? null,
+      webhookMasked: masked?.masked ?? null,
+      hasToken: Boolean(token),
+      lastDispatchedAt: destinationChanged ? null : existing.lastDispatchedAt,
+      lastError: null,
+    };
 
-  await saveStoredAlertConfig(next);
-  return toSummary(next);
-}
-
-function currentMonthString(): string {
-  return new Intl.DateTimeFormat("sv-SE", {
-    timeZone: config.timeZone,
-    year: "numeric",
-    month: "2-digit",
-  }).format(new Date());
+    await saveStoredAlertConfig(next, db);
+    if (destinationChanged) {
+      await query("DELETE FROM settings WHERE key=$1", [ALERTS_SENT_KEY], db);
+    }
+    return toSummary(next);
+  });
 }
 
 async function currentMonthBudgetUsage(): Promise<BudgetUsageItem[]> {
-  const month = currentMonthString();
+  const month = monthInTimeZone(config.timeZone);
   const { from, to } = dateWindow(month);
 
   const planKeys = await query<{ key: string }>(
@@ -267,24 +296,50 @@ async function currentMonthBudgetUsage(): Promise<BudgetUsageItem[]> {
   return items;
 }
 
-export async function getActiveAlerts(): Promise<OperationalAlert[]> {
+async function loadOperationsStatus(): Promise<{
+  workerAt: string | null;
+  backup: BackupScheduleStatus;
+}> {
+  const [heartbeatRows, backup] = await Promise.all([
+    query<{ updated_at: string }>(
+      "SELECT updated_at::text AS updated_at FROM settings WHERE key='worker_heartbeat'",
+    ),
+    getBackupSchedule(),
+  ]);
+  return { workerAt: heartbeatRows[0]?.updated_at ?? null, backup };
+}
+
+export async function getOperationsHealth() {
+  const status = await loadOperationsStatus();
+  const now = new Date();
+  const worker = workerHealth(status.workerAt, now);
+  const backup = backupHealth(status.backup, now);
+  return {
+    ok: worker === "ok" && (backup === "ok" || backup === "off"),
+    worker,
+    backup,
+  };
+}
+
+export async function getActiveAlerts(
+  budgetThresholdPercent?: number,
+): Promise<OperationalAlert[]> {
   const [
-    stored,
+    threshold,
     bankConnections,
-    heartbeatRows,
+    operations,
     failedEmailRows,
     lidl,
     budgets,
   ] = await Promise.all([
-    loadStoredAlertConfig(),
+    budgetThresholdPercent ??
+      loadStoredAlertConfig().then((stored) => stored.budgetThresholdPercent),
     query<BankConnectionHealth>(
       "SELECT id, bank_name, status, valid_until::text AS valid_until, last_error FROM bank_connections WHERE status <> 'disconnected' ORDER BY bank_name",
     ),
-    query<{ updated_at: string }>(
-      "SELECT updated_at::text AS updated_at FROM settings WHERE key='worker_heartbeat'",
-    ),
+    loadOperationsStatus(),
     query<{ count: number }>(
-      "SELECT count(*)::int AS count FROM inbound_emails WHERE status='error'",
+      "SELECT count(*)::int AS count FROM inbound_emails WHERE status='error' AND resolved_at IS NULL",
     ),
     lidlStatus(),
     currentMonthBudgetUsage(),
@@ -295,11 +350,11 @@ export async function getActiveAlerts(): Promise<OperationalAlert[]> {
       bankConnections,
       lidlEnabled: Boolean(lidl?.enabled),
       lidlError: lidl?.error ?? null,
-      workerAt: heartbeatRows[0]?.updated_at ?? null,
+      ...operations,
       failedEmailsCount: failedEmailRows[0]?.count ?? 0,
       budgets,
     },
-    { budgetThresholdPercent: stored.budgetThresholdPercent },
+    { budgetThresholdPercent: threshold },
   );
 }
 
@@ -350,59 +405,84 @@ async function deliverWebhook(
   }
 }
 
-export async function dispatchPendingAlerts(): Promise<{ sent: number }> {
-  const stored = await loadStoredAlertConfig();
-  if (!stored.enabled || !stored.cipher) return { sent: 0 };
-
-  const { webhookUrl, token } = decryptSecrets(stored);
-  if (!webhookUrl) return { sent: 0 };
-
-  const alerts = await getActiveAlerts();
-  const [sentRow] = await query<{ value: unknown }>(
-    "SELECT value FROM settings WHERE key=$1",
-    [ALERTS_SENT_KEY],
+async function updateDeliveryMetadata(
+  stored: StoredAlertConfig,
+  metadata: Partial<Pick<StoredAlertConfig, "lastDispatchedAt" | "lastError">>,
+  db: DB,
+): Promise<boolean> {
+  const [updated] = await query(
+    `UPDATE settings SET value=value || $2::jsonb,updated_at=now()
+     WHERE key=$1 AND value->>'deliveryId' IS NOT DISTINCT FROM $3
+     RETURNING key`,
+    [ALERTS_CONFIG_KEY, JSON.stringify(metadata), stored.deliveryId],
+    db,
   );
-  const sentMap: SentAlertMap =
-    sentRow?.value && typeof sentRow.value === "object"
-      ? (sentRow.value as SentAlertMap)
-      : {};
+  return Boolean(updated);
+}
 
-  const { toSend, nextSent } = selectAlertsToDispatch(alerts, sentMap, {
-    enabledCategories: stored.categories,
-  });
+async function saveSentAlerts(sent: SentAlertMap, db: DB) {
+  await query(
+    "INSERT INTO settings(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=now()",
+    [ALERTS_SENT_KEY, JSON.stringify(sent)],
+    db,
+  );
+}
 
-  if (toSend.length === 0) {
-    if (Object.keys(nextSent).length !== Object.keys(sentMap).length) {
-      await query(
-        "INSERT INTO settings(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=now()",
-        [ALERTS_SENT_KEY, JSON.stringify(nextSent)],
-      );
-    }
-    return { sent: 0 };
-  }
-
-  try {
-    await deliverWebhook(webhookUrl, stored.format, toSend, token);
-    const now = new Date().toISOString();
-    await query(
-      "INSERT INTO settings(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=now()",
-      [ALERTS_SENT_KEY, JSON.stringify(nextSent)],
+export async function dispatchPendingAlerts(): Promise<{ sent: number }> {
+  return transaction(async (db) => {
+    const [lock] = await query<{ acquired: boolean }>(
+      "SELECT pg_try_advisory_xact_lock($1) AS acquired",
+      [ALERT_DISPATCH_LOCK_ID],
+      db,
     );
-    await saveStoredAlertConfig({
-      ...stored,
-      lastDispatchedAt: now,
-      lastError: null,
+    if (!lock.acquired) return { sent: 0 };
+
+    const stored = await loadStoredAlertConfig(db);
+    if (!stored.enabled || !stored.cipher) return { sent: 0 };
+
+    const { webhookUrl, token } = decryptSecrets(stored);
+    if (!webhookUrl) return { sent: 0 };
+
+    const alerts = await getActiveAlerts(stored.budgetThresholdPercent);
+    const [sentRow] = await query<{ value: unknown }>(
+      "SELECT value FROM settings WHERE key=$1",
+      [ALERTS_SENT_KEY],
+      db,
+    );
+    const sentMap: SentAlertMap =
+      sentRow?.value && typeof sentRow.value === "object"
+        ? (sentRow.value as SentAlertMap)
+        : {};
+    const { toSend, nextSent } = selectAlertsToDispatch(alerts, sentMap, {
+      enabledCategories: stored.categories,
     });
+    if (toSend.length === 0) {
+      if (Object.keys(nextSent).length !== Object.keys(sentMap).length) {
+        const current = await loadStoredAlertConfig(db, true);
+        if (current.deliveryId === stored.deliveryId) {
+          await saveSentAlerts(nextSent, db);
+        }
+      }
+      return { sent: 0 };
+    }
+
+    try {
+      await deliverWebhook(webhookUrl, stored.format, toSend, token);
+    } catch (error) {
+      const lastError =
+        error instanceof AppError ? error.message : "Webhook delivery failed.";
+      await updateDeliveryMetadata(stored, { lastError }, db);
+      return { sent: 0 };
+    }
+
+    const updated = await updateDeliveryMetadata(
+      stored,
+      { lastDispatchedAt: new Date().toISOString(), lastError: null },
+      db,
+    );
+    if (updated) await saveSentAlerts(nextSent, db);
     return { sent: toSend.length };
-  } catch (error) {
-    const message =
-      error instanceof AppError ? error.message : "Webhook delivery failed.";
-    await saveStoredAlertConfig({
-      ...stored,
-      lastError: message,
-    });
-    return { sent: 0 };
-  }
+  });
 }
 
 export async function sendTestAlert(): Promise<{ ok: true }> {
@@ -424,19 +504,16 @@ export async function sendTestAlert(): Promise<{ ok: true }> {
 
   try {
     await deliverWebhook(webhookUrl, stored.format, [testAlert], token);
-    await saveStoredAlertConfig({
-      ...stored,
-      lastDispatchedAt: new Date().toISOString(),
-      lastError: null,
-    });
+    await updateDeliveryMetadata(
+      stored,
+      { lastDispatchedAt: new Date().toISOString(), lastError: null },
+      pool,
+    );
     return { ok: true };
   } catch (error) {
     const message =
       error instanceof AppError ? error.message : "Webhook delivery failed.";
-    await saveStoredAlertConfig({
-      ...stored,
-      lastError: message,
-    });
+    await updateDeliveryMetadata(stored, { lastError: message }, pool);
     throw error instanceof AppError ? error : new AppError(message, 502);
   }
 }

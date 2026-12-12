@@ -1,12 +1,12 @@
-const tallinnTimestamp = new Intl.DateTimeFormat("en-GB", {
-  timeZone: "Europe/Tallinn",
-  year: "numeric",
-  month: "short",
-  day: "2-digit",
-  hour: "2-digit",
-  minute: "2-digit",
-  hourCycle: "h23",
-});
+export const DEFAULT_TIME_ZONE = "Europe/Tallinn";
+
+export function dateInTimeZone(timeZone: string, instant = new Date()) {
+  return new Intl.DateTimeFormat("sv-SE", { timeZone }).format(instant);
+}
+
+export function monthInTimeZone(timeZone: string, instant = new Date()) {
+  return dateInTimeZone(timeZone, instant).slice(0, 7);
+}
 
 const calendarDate = new Intl.DateTimeFormat("en-GB", {
   timeZone: "UTC",
@@ -29,10 +29,18 @@ export function shortDate(value: string | null) {
     : "Date not provided";
 }
 
-export function dateTime(value: string | null | undefined) {
+export function dateTime(value: string | null | undefined, timeZone: string) {
   if (!value) return "Not yet";
   const parts = Object.fromEntries(
-    tallinnTimestamp
+    new Intl.DateTimeFormat("en-GB", {
+      timeZone,
+      year: "numeric",
+      month: "short",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      hourCycle: "h23",
+    })
       .formatToParts(new Date(value))
       .map(({ type, value }) => [type, value]),
   );

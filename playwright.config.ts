@@ -2,6 +2,7 @@ import { defineConfig } from "@playwright/test";
 import { existsSync, readdirSync } from "node:fs";
 import path from "node:path";
 import { homedir } from "node:os";
+import { e2eOrigin } from "./scripts/e2e-config";
 function cachedChromium() {
   if (process.env.PLAYWRIGHT_EXECUTABLE_PATH)
     return process.env.PLAYWRIGHT_EXECUTABLE_PATH;
@@ -26,7 +27,7 @@ export default defineConfig({
   fullyParallel: false,
   timeout: 90000,
   use: {
-    baseURL: "http://127.0.0.1:4318",
+    baseURL: e2eOrigin,
     headless: true,
     launchOptions: { executablePath: cachedChromium() },
     screenshot: "only-on-failure",
@@ -34,7 +35,7 @@ export default defineConfig({
   },
   webServer: {
     command: "tsx scripts/e2e-server.ts",
-    url: "http://127.0.0.1:4318/api/health",
+    url: `${e2eOrigin}/api/health`,
     reuseExistingServer: false,
     timeout: 120000,
     gracefulShutdown: { signal: "SIGTERM", timeout: 10000 },

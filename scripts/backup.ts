@@ -1,4 +1,5 @@
 import path from "node:path";
+import { AUTOMATED_BACKUP_PATTERN } from "../src/lib/alerts";
 import { config, assertConfig } from "../src/server/config";
 import { writeBackup } from "../src/server/backup";
 
@@ -10,6 +11,8 @@ const output = path.resolve(
       `expenses-${new Date().toISOString().replace(/[:.]/g, "-")}.enc`,
     ),
 );
+if (AUTOMATED_BACKUP_PATTERN.test(path.basename(output)))
+  throw new Error("That filename is reserved for scheduled backups.");
 await writeBackup(
   config.databaseUrl,
   config.dataDir,

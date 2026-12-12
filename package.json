@@ -16,6 +16,8 @@
     "setup": "tsx scripts/setup.ts",
     "test": "vitest run",
     "test:integration": "tsx scripts/integration-test.ts",
+    "test:backup": "tsx scripts/backup-test.ts",
+    "test:ledger": "tsx scripts/ledger-test.ts",
     "test:accounting": "tsx scripts/accounting-test.ts",
     "test:e2e": "playwright test",
     "typecheck": "tsc --noEmit",

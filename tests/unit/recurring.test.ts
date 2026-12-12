@@ -369,7 +369,7 @@ describe("matchBillsToTransactions", () => {
       month: "2026-10",
     });
 
-    expect(matches).toEqual([
+    expect(matches).toMatchObject([
       {
         billId: "b-booked",
         savedStatus: "unpaid",
@@ -411,6 +411,173 @@ describe("matchBillsToTransactions", () => {
         matchedMerchant: null,
       },
     ]);
+  });
+
+  it("keeps a second bill reserved when one booking may explain a manual status", () => {
+    const manual = bill({
+      id: "manual",
+      name: "Provider",
+      amount: 4000,
+      status: "paid",
+    });
+    const automatic = bill({
+      id: "automatic",
+      name: "Second service",
+      amount: 4000,
+      matchMerchant: "Provider",
+    });
+    const first = matchTx({ id: "first", merchant: "Provider", amount: -4000 });
+    const second = matchTx({
+      id: "second",
+      merchant: "Provider",
+      amount: -4000,
+    });
+    const options = { currency: "EUR", month: "2026-10" };
+
+    const [paid, reserved] = matchBillsToTransactions(
+      [manual, automatic],
+      [first],
+      options,
+    );
+    expect(paid).toMatchObject({
+      effectiveStatus: "paid",
+      transactionId: null,
+      candidateIds: ["first"],
+    });
+    expect(reserved).toMatchObject({
+      effectiveStatus: "unpaid",
+      transactionId: null,
+      review: "ambiguous",
+      candidateIds: ["first"],
+    });
+    const confirmed = { ...manual, paymentId: "first" };
+    expect(
+      matchBillsToTransactions([confirmed, automatic], [first], options).map(
+        (match) => match.transactionId,
+      ),
+    ).toEqual(["first", null]);
+    expect(
+      matchBillsToTransactions(
+        [automatic, confirmed],
+        [first, second],
+        options,
+      ).map((match) => match.transactionId),
+    ).toEqual(["second", "first"]);
+  });
+
+  it("requires confirmation for equally plausible payments and overlapping rules", () => {
+    const options = { currency: "EUR", month: "2026-10" };
+    const first = matchTx({
+      id: "first",
+      merchant: "Provider",
+      amount: -4000,
+      description: "Internet",
+    });
+    const second = { ...first, id: "second" };
+    const internet = bill({
+      id: "internet",
+      name: "Internet",
+      amount: 4000,
+      matchMerchant: "Provider",
+      matchPattern: "Internet",
+    });
+    const broad = bill({
+      id: "broad",
+      name: "Phone",
+      amount: 4000,
+      matchMerchant: "Provider",
+    });
+    expect(
+      matchBillsToTransactions([internet, broad], [first], options).map(
+        (match) => match.review,
+      ),
+    ).toEqual(["ambiguous", "ambiguous"]);
+    expect(
+      matchBillsToTransactions([internet], [first, second], options)[0],
+    ).toMatchObject({
+      transactionId: null,
+      review: "ambiguous",
+      candidateIds: ["first", "second"],
+    });
+    expect(
+      matchBillsToTransactions(
+        [{ ...internet, rejectedPaymentIds: ["first"] }],
+        [first, second],
+        options,
+      )[0].transactionId,
+    ).toBe("second");
+    expect(
+      matchBillsToTransactions(
+        [broad],
+        [{ ...first, merchant: "Other Provider", merchantGroup: null }],
+        options,
+      )[0],
+    ).toMatchObject({
+      transactionId: null,
+      review: "unlikely",
+      candidateIds: ["first"],
+    });
+    expect(
+      matchBillsToTransactions(
+        [broad],
+        [{ ...first, date: "2026-10-28" }],
+        options,
+      )[0],
+    ).toMatchObject({ transactionId: null, review: "unlikely" });
+  });
+
+  it("follows pending confirmations and rejections through settlement", () => {
+    const options = { currency: "EUR", month: "2026-10" };
+    const pending = matchTx({
+      id: "pending",
+      merchant: "Provider",
+      amount: -1000,
+      status: "PDNG",
+    });
+    const booked = {
+      ...pending,
+      id: "booked",
+      status: "BOOK" as const,
+      settledFromIds: ["pending"],
+    };
+    const linked = bill({
+      id: "linked",
+      name: "Linked",
+      status: "pending",
+      paymentId: "pending",
+    });
+    const duplicate = bill({
+      id: "duplicate",
+      name: "Duplicate",
+      paymentId: "booked",
+    });
+    const rejected = bill({
+      id: "rejected",
+      name: "Rejected",
+      matchMerchant: "Provider",
+      rejectedPaymentIds: ["pending"],
+    });
+    expect(
+      matchBillsToTransactions([linked], [pending], options)[0],
+    ).toMatchObject({
+      effectiveStatus: "pending",
+      transactionId: "pending",
+      autoMatched: false,
+    });
+    expect(
+      matchBillsToTransactions([rejected, linked], [pending, booked], options),
+    ).toMatchObject([
+      { effectiveStatus: "unpaid", candidateIds: [] },
+      { effectiveStatus: "paid", transactionId: "booked", autoMatched: false },
+    ]);
+    expect(
+      matchBillsToTransactions([linked, duplicate], [booked], options).map(
+        (match) => match.review,
+      ),
+    ).toEqual(["unavailable", "unavailable"]);
+    expect(
+      matchBillsToTransactions([rejected], [booked], options)[0],
+    ).toMatchObject({ transactionId: null, candidateIds: [] });
   });
 
   it("uses matchPattern to disambiguate multiple bills from the same merchant without double-matching", () => {

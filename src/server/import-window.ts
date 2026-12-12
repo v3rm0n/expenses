@@ -1,7 +1,11 @@
 import { query, pool, transaction, type DB } from "./db";
 import { validDate } from "../lib/money";
 import { AppError } from "./errors";
-import { applyAllocations } from "./ledger";
+import {
+  applyAllocations,
+  lockReceiptAllocations,
+  refreshReceiptAllocations,
+} from "./ledger";
 
 export const DEFAULT_IMPORT_START_DATE = "2026-01-01";
 const windowLock = 4317005;
@@ -17,13 +21,17 @@ export async function importStartDate(db: DB = pool) {
 
 // Imports hold a shared transaction lock, so changing the date and pruning
 // records cannot race an import that read the previous setting.
-export async function lockImportWindow(db: DB, exclusive = false) {
+export async function acquireImportLock(db: DB, exclusive = false) {
   await db.query(
     exclusive
       ? "SELECT pg_advisory_xact_lock($1)"
       : "SELECT pg_advisory_xact_lock_shared($1)",
     [windowLock],
   );
+}
+
+export async function lockImportWindow(db: DB, exclusive = false) {
+  await acquireImportLock(db, exclusive);
   return importStartDate(db);
 }
 
@@ -37,6 +45,7 @@ export async function requireImportDate(date: string, db: DB) {
 
 export async function removeReceipts(ids: string[], db: DB) {
   if (!ids.length) return 0;
+  await lockReceiptAllocations(db);
   // Duplicate documents belong to the same purchase, including ones that
   // have not yet had their own purchase date populated.
   const discarded = await query<{ id: string }>(
@@ -81,8 +90,8 @@ export async function removeReceipts(ids: string[], db: DB) {
 export async function saveImportStartDate(date: string) {
   const start = validDate(date);
   return transaction(async (db) => {
-    await db.query("SELECT pg_advisory_xact_lock($1)", [windowLock]);
-    const previous = await importStartDate(db);
+    const previous = await lockImportWindow(db, true);
+    await lockReceiptAllocations(db);
     await db.query(
       "INSERT INTO settings(key,value) VALUES('import_start_date',$1) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=now()",
       [JSON.stringify(start)],
@@ -115,9 +124,13 @@ export async function saveImportStartDate(date: string) {
     );
     for (const row of affected)
       await db.query(
-        "UPDATE receipts SET status=CASE WHEN EXISTS(SELECT 1 FROM receipt_payments WHERE receipt_id=$1) THEN 'matched' WHEN status='matched' THEN 'ready' ELSE status END,updated_at=now() WHERE id=$1",
+        "UPDATE receipts SET status='ready',updated_at=now() WHERE id=$1 AND status='matched' AND NOT EXISTS(SELECT 1 FROM receipt_payments WHERE receipt_id=$1)",
         [row.receipt_id],
       );
+    await refreshReceiptAllocations(
+      affected.map((row) => row.receipt_id),
+      db,
+    );
     await db.query(
       `UPDATE accounts a SET history_from=(SELECT min(booked_at) FROM transactions WHERE account_id=a.id),
         history_to=(SELECT max(booked_at) FROM transactions WHERE account_id=a.id) WHERE source='bank'`,

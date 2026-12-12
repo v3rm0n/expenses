@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   emptyPlan,
+  copyBillToAnotherMonth,
+  nextBillDueDate,
   goalProgress,
   monthTiming,
   spendingOutlook,
@@ -178,71 +180,64 @@ describe("spending outlook", () => {
     expect(result.variableRemaining).toBe(40000);
     expect(result.forecastSpending).toBe(70000);
   });
-  it("derives booked cash balance from synced non-ignored bank accounts by currency", () => {
-    expect(syncedCashBalance([], "EUR")).toBeNull();
-    expect(
-      syncedCashBalance(
-        [
-          {
-            source: "bank",
-            ignored: false,
-            balance: {
-              balances: [
-                {
-                  balance_type: "CLAV",
-                  balance_amount: { amount: "900.00", currency: "EUR" },
-                },
-                {
-                  balance_type: "CLBD",
-                  balance_amount: { amount: "1000.50", currency: "EUR" },
-                },
-              ],
-            },
-          },
-          {
-            source: "bank",
-            ignored: false,
-            balance: {
-              balances: [
-                {
-                  balance_type: "ITBD",
-                  balance_amount: { amount: "250.00", currency: "EUR" },
-                },
-                {
-                  balance_type: "CLBD",
-                  balance_amount: { amount: "500.00", currency: "USD" },
-                },
-              ],
-            },
-          },
-          {
-            source: "bank",
-            ignored: true,
-            balance: {
-              balances: [
-                {
-                  balance_type: "CLBD",
-                  balance_amount: { amount: "9999.00", currency: "EUR" },
-                },
-              ],
-            },
-          },
-          {
-            source: "cash",
-            ignored: false,
-            balance: {
-              balances: [
-                {
-                  balance_type: "CLBD",
-                  balance_amount: { amount: "50.00", currency: "EUR" },
-                },
-              ],
-            },
-          },
-        ],
-        "EUR",
-      ),
-    ).toBe(125050);
+  it("uses fresh, eligible bank balances and reserves pending cash only for booked balances", () => {
+    const now = Date.parse("2026-11-10T12:00:00Z");
+    const wallet = {
+      source: "bank",
+      ignored: false,
+      currency: "EUR",
+      linked: true,
+      consent_active: true,
+      balance_refreshed_at: new Date(now).toISOString(),
+      balance_error: null,
+      pending_outgoing: 2000,
+    };
+    const booked = {
+      balance_type: "CLBD",
+      balance_amount: { amount: "100.00", currency: "EUR" },
+    };
+    const available = {
+      balance_type: "ITAV",
+      balance_amount: { amount: "80.00", currency: "EUR" },
+    };
+    expect(syncedCashBalance([], "EUR", now).amount).toBeNull();
+    const result = syncedCashBalance(
+      [
+        { ...wallet, balance: { balances: [available, booked] } },
+        { ...wallet, balance: { balances: [available] } },
+        { ...wallet, balance: { balances: [booked] }, linked: false },
+        { ...wallet, balance: { balances: [booked] }, consent_active: false },
+        { ...wallet, balance: { balances: [booked] }, ignored: true },
+        { ...wallet, balance: { balances: [booked] }, currency: "USD" },
+        {
+          ...wallet,
+          balance: { balances: [booked] },
+          balance_refreshed_at: "2026-11-07",
+        },
+        {
+          ...wallet,
+          balance: { balances: [booked] },
+          balance_error: "Refresh failed",
+        },
+        {
+          ...wallet,
+          balance: { balances: [booked] },
+          balance_refreshed_at: null,
+        },
+      ],
+      "EUR",
+      now,
+    );
+    expect(result).toEqual({
+      amount: 18000,
+      pendingOutgoing: 2000,
+      included: 2,
+      available: 1,
+      inactive: 2,
+      stale: 1,
+      missing: 2,
+      refreshedAt: wallet.balance_refreshed_at,
+    });
   });
   it("does not let a paid bill without a category cancel everyday spending", () => {
     const rent = {
@@ -268,7 +263,7 @@ describe("spending outlook", () => {
     );
     expect(result.variableSpent).toBe(40000);
     expect(result.variableRemaining).toBe(60000);
-    // The same uncategorized bill booked in a daily-pace category is excluded.
+    // The manual status has no payment allocation to exclude.
     const inGroceries = spendingOutlook(
       input({
         month: "2026-11",
@@ -281,7 +276,7 @@ describe("spending outlook", () => {
         ],
       }),
     );
-    expect(inGroceries.variableSpent).toBe(50000);
+    expect(inGroceries.variableSpent).toBe(60000);
   });
   it("does not repeat one-off purchases even when a category explicitly uses daily pace", () => {
     const base = input();
@@ -498,6 +493,90 @@ describe("spending outlook", () => {
     expect(result.unpaidBills[0].date).toBe("2028-02-29");
     expect(monthTiming("2028-02", "2028-02-29").remainingDays).toBe(0);
   });
+  it("reserves quarterly and yearly amounts only in due months and clamps month-end dates", () => {
+    const quarterly = {
+      id: "quarterly",
+      name: "Quarterly",
+      cadence: "quarterly" as const,
+      dueMonth: "2027-11",
+      dueDay: 31,
+      amount: 9000,
+      status: "unpaid" as const,
+      categoryId: null,
+    };
+    const annual = {
+      ...quarterly,
+      id: "annual",
+      name: "Annual",
+      cadence: "yearly" as const,
+      dueMonth: "2028-02",
+      amount: 12000,
+    };
+    const plan = {
+      ...emptyPlan(),
+      bills: [quarterly, annual],
+      spendingLimit: 50000,
+      cashBalance: 50000,
+    };
+    const forecast = (month: string) =>
+      spendingOutlook(
+        input({
+          plan,
+          month,
+          today: `${month}-10`,
+          spending: 0,
+          categories: [],
+        }),
+      );
+    expect(forecast("2027-08").unpaidTotal).toBe(0);
+    expect(forecast("2027-11").unpaidBills.map((bill) => bill.date)).toEqual([
+      "2027-11-30",
+    ]);
+    expect(forecast("2027-12").unpaidTotal).toBe(0);
+    expect(forecast("2028-01").unpaidTotal).toBe(0);
+    const february = forecast("2028-02");
+    expect(february.unpaidBills.map((bill) => bill.date)).toEqual([
+      "2028-02-29",
+      "2028-02-29",
+    ]);
+    expect(february.unpaidTotal).toBe(21000);
+    expect(february.cashBeforePayday).toBe(29000);
+    expect(february.allowance).toBe(29000);
+    expect(forecast("2028-05").unpaidTotal).toBe(9000);
+    expect(nextBillDueDate(quarterly, "2027-12")).toBe("2028-02-29");
+    expect(nextBillDueDate(annual, "2028-02", true)).toBe("2029-02-28");
+    expect(
+      copyBillToAnotherMonth({
+        ...annual,
+        status: "paid",
+        paymentId: "booked",
+        rejectedPaymentIds: ["rejected"],
+      }),
+    ).toEqual({ ...annual, paymentId: null, rejectedPaymentIds: [] });
+  });
+
+  it("projects only the remainder of booked allocations after exact pace exclusions", () => {
+    const result = spendingOutlook(
+      input({
+        month: "2026-04",
+        today: "2026-04-10",
+        spending: 12000,
+        categories: [
+          {
+            id: "transport",
+            name: "Transport",
+            color: "",
+            amount: 12000,
+            excludedPaceAmount: 9000,
+          },
+        ],
+      }),
+    );
+    expect(result.variableSpent).toBe(3000);
+    expect(result.variableRemaining).toBe(6000);
+    expect(result.categories[0].projected).toBe(18000);
+  });
+
   it("uses annual catch-up pace and reverses progress when contributions are returned", () => {
     const goal = goalProgress("2026-10", 10000, 120000, -5000, 85000);
     expect(goal.target).toBe(10000);

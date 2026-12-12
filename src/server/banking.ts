@@ -5,10 +5,26 @@ import { pool, query, transaction, type DB } from "./db";
 import { decrypt, digest, encrypt, secretToken } from "./crypto";
 import { AppError, publicError } from "./errors";
 import type { Bank, BankTransaction } from "../lib/types";
-import { parseMoney, validDate } from "../lib/money";
-import { transactionKind, normalize } from "../lib/classification";
-import { applyAllocations, autoMatchReceipt, linkReceipt } from "./ledger";
-import { inheritReceiptRequirement } from "./merchant-history";
+import { dateInTimeZone } from "../lib/dates";
+import { parseMoney, prorate, validDate } from "../lib/money";
+import {
+  allocationAmount,
+  transactionKind,
+  normalize,
+} from "../lib/classification";
+import {
+  applyAllocations,
+  autoMatchReceipt,
+  linkReceipt,
+  lockReceiptAllocations,
+  refreshReceiptAllocations,
+  type AllocationBatch,
+} from "./ledger";
+import {
+  explicitReceiptRequirement,
+  inheritReceiptRequirement,
+  MerchantHistory,
+} from "./merchant-history";
 import { enqueue } from "./queue";
 import { importStartDate, lockImportWindow } from "./import-window";
 
@@ -138,6 +154,22 @@ type SessionResponse = {
     details?: string;
   }>;
 };
+const noLinkedAccounts =
+  "No linked accounts were returned. Link each intended account in Enable Banking, then reconnect.";
+
+function renewalWarning(
+  accounts: { provider_uid: string | null; ignored: boolean }[],
+) {
+  if (!accounts.some((account) => account.provider_uid))
+    return noLinkedAccounts;
+  const missing = accounts.filter(
+    (account) => !account.provider_uid && !account.ignored,
+  ).length;
+  if (missing)
+    return `${missing} previously linked ${missing === 1 ? "wallet is" : "wallets are"} missing from this consent. Reconnect and link each intended account.`;
+  return null;
+}
+
 export async function completeBankAuthorization(
   state: string,
   code: string,
@@ -164,6 +196,15 @@ export async function completeBankAuthorization(
     throw new AppError("The bank did not return an authorization code.");
   const response = await bankingRequest<SessionResponse>("/sessions", { code });
   const id = await transaction(async (db) => {
+    const [existing] = await query(
+      "SELECT id FROM bank_connections WHERE bank_name=$1 AND country=$2",
+      [pending.bank.name, pending.bank.country],
+      db,
+    );
+    if (existing)
+      await db.query("SELECT pg_advisory_xact_lock(hashtext($1))", [
+        `bank:${existing.id}`,
+      ]);
     const [connection] = await query(
       `INSERT INTO bank_connections(bank_name,country,bank_metadata,session_cipher,valid_until)
       VALUES($1,$2,$3,$4,$5) ON CONFLICT(bank_name,country) DO UPDATE SET bank_metadata=excluded.bank_metadata,
@@ -178,10 +219,12 @@ export async function completeBankAuthorization(
       db,
     );
     await db.query(
-      "UPDATE accounts SET provider_uid=NULL WHERE connection_id=$1",
+      `UPDATE accounts SET provider_uid=NULL, balance_error='Refresh balances after reconnecting.'
+       WHERE connection_id=$1`,
       [connection.id],
     );
     for (const account of response.accounts) {
+      if (!account.uid || !account.identification_hash) continue;
       // A shared IBAN can represent different currency wallets.
       const identity = `${account.identification_hash}:${account.currency || "MULTI"}`;
       await db.query(
@@ -198,11 +241,18 @@ export async function completeBankAuthorization(
         ],
       );
     }
-    if (!response.accounts.length)
-      await db.query("UPDATE bank_connections SET last_error=$1 WHERE id=$2", [
-        "No linked accounts were returned. Link each intended account in Enable Banking, then reconnect.",
-        connection.id,
-      ]);
+    const wallets = await query<{
+      provider_uid: string | null;
+      ignored: boolean;
+    }>(
+      "SELECT provider_uid,ignored FROM accounts WHERE connection_id=$1",
+      [connection.id],
+      db,
+    );
+    await db.query("UPDATE bank_connections SET last_error=$1 WHERE id=$2", [
+      renewalWarning(wallets),
+      connection.id,
+    ]);
     return connection.id as string;
   });
   await enqueue("bank-sync", { connectionId: id }, id);
@@ -249,6 +299,24 @@ export function bankFingerprint(raw: BankTransaction): string {
     ]),
   );
 }
+function bankRevisionKey(raw: BankTransaction) {
+  // The provider may change transaction_id between requests for the same entry.
+  const { transaction_id: _id, ...entry } = raw;
+  return JSON.stringify(entry, (_key, value) =>
+    value && typeof value === "object" && !Array.isArray(value)
+      ? Object.fromEntries(
+          Object.entries(value).sort(([a], [b]) => a.localeCompare(b)),
+        )
+      : value,
+  );
+}
+
+async function lockBankAccount(db: DB, accountId: string) {
+  await db.query("SELECT pg_advisory_xact_lock(hashtext($1))", [
+    `bank-account:${accountId}`,
+  ]);
+}
+
 export async function importBankTransactions(
   accountId: string,
   records: BankTransaction[],
@@ -257,6 +325,8 @@ export async function importBankTransactions(
   if (db === pool)
     return transaction((tx) => importBankTransactions(accountId, records, tx));
   const startDate = await lockImportWindow(db);
+  await lockReceiptAllocations(db);
+  await lockBankAccount(db, accountId);
   const ownIbans = new Set(
     (
       await query(
@@ -268,15 +338,87 @@ export async function importBankTransactions(
   );
   records = records.filter((raw) => bankStatus(raw));
   const keys = bankSourceKeys(records);
-  const bookedIds = new Set<string>();
-  let count = 0;
+  const candidates = new Map<string, BankTransaction[]>();
   for (const [index, raw] of records.entries()) {
-    const status = bankStatus(raw)!;
+    const key = keys[index];
+    const group = candidates.get(key);
+    if (group) group.push(raw);
+    else candidates.set(key, [raw]);
+  }
+  const statusPriority = (status: string) =>
+    status === "BOOK" ? 2 : status === "PDNG" ? 1 : 0;
+  const bookedIds = new Set<string>();
+  const batch: AllocationBatch = { history: new MerchantHistory() };
+  let count = 0;
+  const previousRows = await query(
+    `SELECT t.*,EXISTS(SELECT 1 FROM corrections c WHERE c.entity_id=t.id::text AND ${explicitReceiptRequirement}) AS explicit_receipt_requirement
+     FROM transactions t WHERE account_id=$1 AND source_key=ANY($2::text[]) ORDER BY id FOR UPDATE OF t`,
+    [accountId, [...candidates.keys()]],
+    db,
+  );
+  const previousByKey = new Map(
+    previousRows.map((row) => [row.source_key, row]),
+  );
+  const auditRows: { id: string; raw: BankTransaction; hash: string }[] = [];
+  for (const [key, group] of candidates) {
+    const previous = previousByKey.get(key);
+    const previousKey = previous ? bankRevisionKey(previous.raw) : null;
+    const revisions = group.map((raw) => {
+      const payload = JSON.stringify(raw);
+      const revisionKey = bankRevisionKey(raw);
+      return {
+        raw,
+        payload,
+        revisionKey,
+        hash: digest(payload),
+        current: revisionKey === previousKey,
+        status: bankStatus(raw)!,
+      };
+    });
+    const audited =
+      previous && key.startsWith("ref:")
+        ? await query<{ raw: BankTransaction }>(
+            `SELECT DISTINCT raw - 'transaction_id' AS raw FROM transaction_revisions
+             WHERE transaction_id=$1 AND raw - 'transaction_id'=ANY($2::jsonb[])`,
+            [previous.id, revisions.map(({ revisionKey }) => revisionKey)],
+            db,
+          )
+        : [];
+    const seen = new Set(audited.map(({ raw }) => bankRevisionKey(raw)));
+    // A booking takes precedence over a hold, even when the hold arrives
+    // later. Among new revisions without provider ordering, use a stable
+    // payload key. The audit history prevents older variants being replayed.
+    const applicable = revisions
+      .filter(
+        ({ status, revisionKey, current }) =>
+          (!previous ||
+            (!previous.settled_by &&
+              statusPriority(status) >= statusPriority(previous.status))) &&
+          (!seen.has(revisionKey) ||
+            statusPriority(status) > statusPriority(previous?.status) ||
+            digest(revisionKey) === previous?.bank_revision_conflict?.hash ||
+            current),
+      )
+      .sort(
+        (a, b) =>
+          statusPriority(b.status) - statusPriority(a.status) ||
+          Number(a.current) - Number(b.current) ||
+          a.revisionKey.localeCompare(b.revisionKey) ||
+          a.hash.localeCompare(b.hash),
+      );
+    const selected = applicable[0];
+    const audit = (id: string) => {
+      for (const { raw, hash } of revisions) auditRows.push({ id, raw, hash });
+    };
+    if (previous) audit(previous.id);
+    if (!selected) continue;
+    const { raw, status, payload } = selected;
+    const revisionHash = digest(selected.revisionKey);
     const currency = raw.transaction_amount.currency.toUpperCase();
     const magnitude = Math.abs(
       parseMoney(raw.transaction_amount.amount, currency),
     );
-    if (!magnitude) continue;
+    if (!magnitude && !previous) continue;
     const amount =
       raw.credit_debit_indicator === "DBIT" ? -magnitude : magnitude;
     const description = (raw.remittance_information || []).join(" · ").trim();
@@ -310,26 +452,71 @@ export async function importBankTransactions(
       ),
       raw.bank_transaction_code?.code,
     );
-    const fingerprint = bankFingerprint(raw);
-    const key = keys[index];
+    const actualKind = previous?.manual ? previous.kind : kind;
+    if (previous) {
+      const links = await query<{
+        amount: number;
+        currency: string;
+        total: number;
+      }>(
+        `SELECT p.amount,r.currency,r.total FROM receipt_payments p
+         JOIN receipts r ON r.id=p.receipt_id WHERE p.transaction_id=$1`,
+        [previous.id],
+        db,
+      );
+      const linkedAmount = links.reduce((sum, link) => sum + link.amount, 0);
+      const directionChanged = Math.sign(previous.amount) !== Math.sign(amount);
+      const currencyChanged = previous.currency !== currency;
+      const linkConflict =
+        linkedAmount > Math.abs(amount) ||
+        (links.length > 0 &&
+          (directionChanged ||
+            currencyChanged ||
+            links.some(
+              (link) =>
+                link.currency !== currency ||
+                Math.sign(link.total) !== -Math.sign(amount),
+            )));
+      const correctionConflict =
+        previous.manual && (directionChanged || currencyChanged);
+      if (linkConflict || correctionConflict) {
+        const message = linkConflict
+          ? "The bank revised the amount, currency or direction of this payment. Review its receipt links before refreshing the bank."
+          : "The bank revised the currency or direction of this payment. Review its manual classification before refreshing the bank.";
+        await db.query(
+          "UPDATE transactions SET bank_revision_conflict=$2 WHERE id=$1",
+          [
+            previous.id,
+            JSON.stringify({
+              hash: revisionHash,
+              message,
+              amount,
+              currency,
+            }),
+          ],
+        );
+        continue;
+      }
+    }
+    if (!magnitude) continue;
     const [entry] = await query(
       `INSERT INTO transactions(account_id,source_key,source_reference,fingerprint,amount,currency,kind,status,booked_at,value_at,merchant,description,counterparty_iban,mcc,raw)
       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
       ON CONFLICT(account_id,source_key) DO UPDATE SET amount=excluded.amount,currency=excluded.currency,
-      kind=CASE WHEN transactions.manual THEN transactions.kind ELSE excluded.kind END,
-      status=CASE WHEN transactions.settled_by IS NOT NULL THEN transactions.status ELSE excluded.status END,
+      fingerprint=excluded.fingerprint,kind=excluded.kind,status=excluded.status,
       booked_at=excluded.booked_at,value_at=excluded.value_at,merchant=excluded.merchant,description=excluded.description,
-      counterparty_iban=excluded.counterparty_iban,mcc=excluded.mcc,raw=excluded.raw,updated_at=now()
-      RETURNING id,manual,kind AS actual_kind,(xmax=0) AS inserted,
-        (SELECT previous.status FROM transactions previous WHERE previous.id=transactions.id) AS previous_status`,
+      counterparty_iban=excluded.counterparty_iban,mcc=excluded.mcc,raw=excluded.raw,
+      bank_revision_conflict=CASE WHEN $16 THEN transactions.bank_revision_conflict END,
+      updated_at=now()
+      RETURNING id,manual`,
       [
         accountId,
         key,
         raw.entry_reference || null,
-        fingerprint,
+        bankFingerprint(raw),
         amount,
         currency,
-        kind,
+        actualKind,
         status,
         bookedAt,
         raw.value_date?.slice(0, 10) || null,
@@ -337,43 +524,44 @@ export async function importBankTransactions(
         description,
         counterparty,
         raw.merchant_category_code || null,
-        JSON.stringify(raw),
+        payload,
+        selected.current &&
+          revisionHash !== previous?.bank_revision_conflict?.hash,
       ],
       db,
     );
-    await db.query(
-      "INSERT INTO transaction_revisions(transaction_id,payload_hash,raw) VALUES($1,$2,$3) ON CONFLICT DO NOTHING",
-      [entry.id, digest(JSON.stringify(raw)), JSON.stringify(raw)],
-    );
-    // Settle pending payments only for newly booked rows. Rebooking an
-    // existing payment on every overlapping sync could claim a newer,
-    // identical pending payment.
-    if (status === "BOOK" && entry.previous_status !== "BOOK")
+    if (!previous) audit(entry.id);
+    // Only a new booking can settle a pending payment. Replaying a booking
+    // could otherwise claim a newer, identical pending payment.
+    if (status === "BOOK" && previous?.status !== "BOOK")
       bookedIds.add(entry.id);
     if (entry.manual) {
+      // A reimport can move or resize a payment that teaches later rows.
+      if (
+        previous &&
+        (previous.amount !== amount ||
+          previous.currency !== currency ||
+          previous.kind !== actualKind ||
+          previous.status !== status ||
+          previous.merchant !== merchant)
+      )
+        batch.history.categories.clear();
       const existing = await query(
-        "SELECT * FROM allocations WHERE transaction_id=$1",
+        "SELECT * FROM allocations WHERE transaction_id=$1 ORDER BY category_id",
         [entry.id],
         db,
       );
-      const allocationAmount = [
-        "expense",
-        "refund",
-        "investment",
-        "pension",
-      ].includes(entry.actual_kind)
-        ? -amount
-        : 0;
+      const target = allocationAmount(actualKind, amount);
       const existingTotal = existing.reduce((sum, a) => sum + a.amount, 0);
       if (
         existing.length &&
-        allocationAmount &&
-        existingTotal !== allocationAmount &&
+        target &&
+        existingTotal !== target &&
         existingTotal !== 0
       ) {
-        const shares = prorateLocal(
+        const shares = prorate(
           existing.map((a) => a.amount),
-          allocationAmount,
+          target,
         );
         for (let i = 0; i < existing.length; i++)
           await db.query(
@@ -381,14 +569,26 @@ export async function importBankTransactions(
             [shares[i], entry.id, existing[i].category_id],
           );
       }
-    } else await applyAllocations(entry.id, db);
-    if (entry.inserted) {
+    } else await applyAllocations(entry.id, db, false, batch);
+    // Reimports can move explicit receipt decisions between history partitions.
+    if (previous?.explicit_receipt_requirement)
+      batch.history.receiptRequirements.clear();
+    if (!previous) {
       await inheritReceiptRequirement(
         { id: entry.id, merchant, kind, currency },
         db,
+        batch.history,
       );
       count++;
     }
+  }
+  for (let i = 0; i < auditRows.length; i += 500) {
+    await db.query(
+      `INSERT INTO transaction_revisions(transaction_id,payload_hash,raw)
+       SELECT r.id,r.hash,r.raw FROM jsonb_to_recordset($1::jsonb) AS r(id uuid,hash text,raw jsonb)
+       ON CONFLICT DO NOTHING`,
+      [JSON.stringify(auditRows.slice(i, i + 500))],
+    );
   }
   for (const id of bookedIds) await settlePendingPayment(id, db);
   return count;
@@ -455,7 +655,10 @@ async function settlePendingPayment(entryId: string, db: DB) {
     )
       return;
     const links = await query(
-      "SELECT * FROM receipt_payments WHERE transaction_id=$1",
+      `SELECT p.*,r.total,r.currency,r.status,
+         (SELECT sum(other.amount) FROM receipt_payments other WHERE other.receipt_id=r.id) <= abs(r.total) AS fits_receipt
+       FROM receipt_payments p
+       JOIN receipts r ON r.id=p.receipt_id WHERE p.transaction_id=$1`,
       [predecessor.id],
       db,
     );
@@ -468,7 +671,22 @@ async function settlePendingPayment(entryId: string, db: DB) {
       (sum, link) => sum + link.amount,
       0,
     );
-    if (linkedAmount <= Math.abs(amount)) {
+    const settledKind = entry.manual
+      ? entry.kind
+      : predecessor.manual
+        ? predecessor.kind
+        : null;
+    if (
+      linkedAmount <= Math.abs(amount) &&
+      links.every(
+        (link) =>
+          ["ready", "matched"].includes(link.status) &&
+          link.fits_receipt &&
+          link.currency === currency &&
+          Math.sign(link.total) === -Math.sign(amount) &&
+          (!settledKind || settledKind === (amount < 0 ? "expense" : "refund")),
+      )
+    ) {
       // An explicit choice on the pending payment wins over a value the
       // booked payment inherited from its merchant's history.
       const [explicit] = await query(
@@ -529,7 +747,11 @@ async function settlePendingPayment(entryId: string, db: DB) {
             ],
           );
         entry.manual = true;
-      }
+      } else if (predecessor.note && !entry.note)
+        await db.query("UPDATE transactions SET note=$2 WHERE id=$1", [
+          entry.id,
+          predecessor.note,
+        ]);
       await db.query("DELETE FROM receipt_payments WHERE transaction_id=$1", [
         predecessor.id,
       ]);
@@ -543,6 +765,7 @@ async function settlePendingPayment(entryId: string, db: DB) {
           link.amount + (existingLink?.amount || 0),
           link.automatic && (existingLink?.automatic ?? true),
           db,
+          true,
         );
       }
       await db.query(
@@ -552,7 +775,6 @@ async function settlePendingPayment(entryId: string, db: DB) {
     }
   }
 }
-import { prorate as prorateLocal } from "../lib/money";
 export async function syncBank(
   connectionId: string,
   psuHeaders: Record<string, string> = {},
@@ -608,15 +830,21 @@ async function syncLockedBank(
     }
     if (new Date(connection.valid_until).valueOf() <= Date.now())
       throw new AppError("Bank consent has expired. Reconnect this bank.", 410);
-    const accounts = await query<{
+    const wallets = await query<{
       id: string;
       name: string;
-      provider_uid: string;
+      ignored: boolean;
+      provider_uid: string | null;
       last_sync_at: string | null;
     }>(
-      "SELECT * FROM accounts WHERE connection_id=$1 AND provider_uid IS NOT NULL AND NOT ignored",
+      "SELECT * FROM accounts WHERE connection_id=$1 ORDER BY name,id",
       [connectionId],
       db,
+    );
+    const warning = renewalWarning(wallets);
+    const accounts = wallets.filter(
+      (account): account is typeof account & { provider_uid: string } =>
+        Boolean(account.provider_uid) && !account.ignored,
     );
     let count = 0;
     const failures: string[] = [];
@@ -629,31 +857,38 @@ async function syncLockedBank(
         failures.push(`${account.name}: ${publicError(error)}`);
       }
     }
-    await transaction(async (tx) => {
-      for (const receipt of await query(
-        "SELECT id FROM receipts WHERE status='ready'",
-        [],
-        tx,
-      ))
-        await autoMatchReceipt(receipt.id, tx);
-    });
+    if (accounts.length)
+      await transaction(async (tx) => {
+        for (const receipt of await query(
+          "SELECT id FROM receipts WHERE status='ready'",
+          [],
+          tx,
+        ))
+          await autoMatchReceipt(receipt.id, tx);
+      });
     if (failures.length)
       throw new AppError(
-        `${failures.length} of ${accounts.length} accounts could not be imported. ${failures.join(" ")}`,
+        [
+          warning,
+          `${failures.length} of ${accounts.length} accounts could not be imported. ${failures.join(" ")}`,
+        ]
+          .filter(Boolean)
+          .join(" "),
         502,
       );
     await db.query(
-      "UPDATE bank_connections SET last_sync_at=now(),last_error=NULL,status='active' WHERE id=$1",
-      [connectionId],
+      `UPDATE bank_connections SET last_sync_at=CASE WHEN $2::text IS NULL AND $3 THEN now() ELSE last_sync_at END,
+       last_error=$2,status='active' WHERE id=$1 AND status='active'`,
+      [connectionId, warning, accounts.length > 0],
     );
     await db.query(
-      "UPDATE import_runs SET status='complete',count=$2,finished_at=now() WHERE id=$1",
-      [run.id, count],
+      "UPDATE import_runs SET status=$2,count=$3,error=$4,finished_at=now() WHERE id=$1",
+      [run.id, warning ? "error" : "complete", count, warning],
     );
   } catch (error) {
     const message = publicError(error);
     await db.query(
-      "UPDATE bank_connections SET last_error=$2,status=CASE WHEN $3 THEN 'expired' ELSE status END WHERE id=$1",
+      "UPDATE bank_connections SET last_error=$2,status=CASE WHEN $3 THEN 'expired' ELSE status END WHERE id=$1 AND status<>'disconnected'",
       [
         connectionId,
         message,
@@ -677,21 +912,17 @@ async function syncAccount(
   psuHeaders: Record<string, string>,
 ) {
   const startDate = await importStartDate(db);
-  const base = new URLSearchParams(
-    account.last_sync_at
-      ? {
-          date_from: new Date(
-            new Date(account.last_sync_at).valueOf() - 14 * 86400000,
-          )
-            .toISOString()
-            .slice(0, 10),
-          date_to: new Intl.DateTimeFormat("sv-SE", {
-            timeZone: config.timeZone,
-          }).format(new Date()),
-          strategy: "default",
-        }
-      : { strategy: "default" },
-  );
+  const base = new URLSearchParams({ strategy: "default" });
+  if (account.last_sync_at) {
+    const lastSync = dateInTimeZone(
+      config.timeZone,
+      new Date(account.last_sync_at),
+    );
+    const from = new Date(`${lastSync}T12:00:00Z`);
+    from.setUTCDate(from.getUTCDate() - 14);
+    base.set("date_from", from.toISOString().slice(0, 10));
+    base.set("date_to", dateInTimeZone(config.timeZone));
+  }
   if (!base.get("date_from") || base.get("date_from")! < startDate)
     base.set("date_from", startDate);
   let cursor: string | null = null,
@@ -747,17 +978,19 @@ async function syncAccount(
   let count = 0;
   await transaction(async (tx) => {
     const currentStart = await lockImportWindow(tx);
+    await lockReceiptAllocations(tx);
+    await lockBankAccount(tx, account.id);
     // The complete history is the bank's current pending snapshot. Pending
     // payments it no longer lists have booked under another identity or were
     // released. Retire these before settlement so obsolete copies cannot make
     // a protected pending receipt or manual correction appear ambiguous.
-    // Pending payments with owner input (corrections, receipt choices, receipt
-    // links, or the one-off flag) wait for settlement instead, until they are
-    // older than the retention period.
+    // Pending payments with owner input wait for settlement instead, until
+    // they are older than the retention period.
     const listed = bankSourceKeys(records.filter((raw) => bankStatus(raw)));
     await tx.query(
       `UPDATE transactions t SET status='SUPERSEDED',updated_at=now() WHERE account_id=$1 AND status='PDNG'
-        AND NOT (source_key=ANY($2::text[])) AND NOT manual AND NOT receipt_not_required AND NOT forecast_excluded
+        AND NOT (source_key=ANY($2::text[])) AND NOT manual AND note='' AND NOT receipt_not_required AND NOT forecast_excluded
+        AND bank_revision_conflict IS NULL
         AND (booked_at IS NULL OR $3::date IS NULL OR booked_at >= $3::date)
         AND NOT EXISTS(SELECT 1 FROM receipt_payments p WHERE p.transaction_id=t.id)
         AND NOT EXISTS(SELECT 1 FROM corrections c WHERE c.entity='transaction' AND c.entity_id=t.id::text
@@ -768,7 +1001,8 @@ async function syncAccount(
     // well before the sync window. Their receipts become free to match again.
     const abandoned = await query<{ id: string }>(
       `UPDATE transactions SET status='SUPERSEDED',updated_at=now() WHERE account_id=$1 AND status='PDNG'
-        AND NOT (source_key=ANY($2::text[])) AND booked_at < $3::date-$4::int RETURNING id`,
+        AND NOT (source_key=ANY($2::text[])) AND bank_revision_conflict IS NULL
+        AND booked_at < $3::date-$4::int RETURNING id`,
       [account.id, listed, base.get("date_from"), PENDING_RETENTION_DAYS],
       tx,
     );
@@ -782,6 +1016,10 @@ async function syncAccount(
         `UPDATE receipts r SET status='ready' WHERE r.id=ANY($1::uuid[]) AND r.status='matched'
           AND NOT EXISTS(SELECT 1 FROM receipt_payments p WHERE p.receipt_id=r.id)`,
         [freed.map((row) => row.receipt_id)],
+      );
+      await refreshReceiptAllocations(
+        freed.map((row) => row.receipt_id),
+        tx,
       );
     }
     count = await importBankTransactions(account.id, records, tx);
@@ -801,17 +1039,26 @@ async function syncAccount(
     );
   });
   try {
-    const balances = await bankingRequest(
+    const balances = await bankingRequest<{ balances?: unknown[] }>(
       `/accounts/${encodeURIComponent(account.provider_uid)}/balances`,
       undefined,
       psuHeaders,
     );
-    await db.query("UPDATE accounts SET balance=$2 WHERE id=$1", [
+    if (!Array.isArray(balances?.balances))
+      throw new AppError(
+        "The bank returned an unreadable balance response.",
+        502,
+      );
+    await db.query(
+      "UPDATE accounts SET balance=$2,balance_refreshed_at=now(),balance_error=NULL WHERE id=$1",
+      [account.id, JSON.stringify(balances)],
+    );
+  } catch (error) {
+    await db.query("UPDATE accounts SET balance_error=$2 WHERE id=$1", [
       account.id,
-      JSON.stringify(balances),
+      publicError(error),
     ]);
-  } catch {
-    /* Transaction synchronization remains successful if only balances are unavailable. */
+    if (error instanceof AppError && error.status === 410) throw error;
   }
   return count;
 }
