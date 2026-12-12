@@ -10,6 +10,8 @@ import {
 import { transactionVisible, journalVisible } from "./account-visibility";
 import {
   earnSpendSummary,
+  monthlyCoverage,
+  completeCoverage,
   type Contributions,
   type MonthlyCategoryBudget,
   type MonthlyTotals,
@@ -185,14 +187,21 @@ export async function spendingAnalysis(
   const priorMonth = priorMonthDate.toISOString().slice(0, 7);
   const priorWindow = periodWindow(priorMonth, periodMonths);
   const budgetPrefix = `spending-plan:${currency}:`;
+  const today = new Intl.DateTimeFormat("sv-SE", {
+    timeZone: config.timeZone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(new Date());
   const [
     months,
     categories,
-    merchants,
+    merchantRows,
     contributions,
     priorMonths,
     priorCategories,
     budgetRows,
+    history,
   ] = await Promise.all([
     monthlyTrend(month, currency, periodMonths),
     query<SpendingAnalysis["categories"][number]>(
@@ -202,11 +211,18 @@ export async function spendingAnalysis(
       GROUP BY month,c.id ORDER BY month,c.name`,
       [currency, from, to],
     ),
-    query<SpendingAnalysis["merchants"][number]>(
+    query<
+      Omit<SpendingAnalysis["merchants"][number], "category_id"> & {
+        category_id: string | null;
+      }
+    >(
       `SELECT to_char(t.booked_at,'YYYY-MM') AS month,a.category_id,merchant_name(t.merchant) AS merchant,sum(a.amount)::bigint AS amount,count(distinct t.id)::int AS count
       FROM ledger_allocations a JOIN ledger_transactions t ON t.id=a.transaction_id
       WHERE t.status='BOOK' AND t.kind IN ('expense','refund') AND t.currency=$1 AND t.booked_at >= $2 AND t.booked_at < $3
-      GROUP BY month,a.category_id,merchant_name(t.merchant) ORDER BY month,merchant,a.category_id`,
+      GROUP BY GROUPING SETS (
+        (to_char(t.booked_at,'YYYY-MM'),merchant_name(t.merchant)),
+        (to_char(t.booked_at,'YYYY-MM'),merchant_name(t.merchant),a.category_id)
+      ) ORDER BY month,merchant,a.category_id`,
       [currency, from, to],
     ),
     contributionTotals(currency, from, to),
@@ -233,7 +249,32 @@ export async function spendingAnalysis(
         `${budgetPrefix}${month}`,
       ],
     ),
+    // Use imported bounds where available and observed bounds for other accounts.
+    query<{ from: string; to: string }>(
+      `WITH activity AS (
+        SELECT account_id,min(booked_at) AS first_day,max(booked_at) AS last_day
+        FROM ledger_transactions WHERE status='BOOK' AND currency=$1
+        GROUP BY account_id
+      )
+      SELECT coalesce(a.history_from,activity.first_day)::text AS "from",
+        coalesce(a.history_to,activity.last_day)::text AS "to"
+      FROM accounts a LEFT JOIN activity ON activity.account_id=a.id
+      WHERE NOT a.ignored AND (a.currency=$1 OR activity.account_id IS NOT NULL)
+        AND coalesce(a.history_from,activity.first_day) IS NOT NULL
+        AND coalesce(a.history_to,activity.last_day) IS NOT NULL`,
+      [currency],
+    ),
   ]);
+  const coverage = monthlyCoverage(
+    months.map((point) => point.month),
+    history,
+    today,
+  );
+  const priorCoverage = monthlyCoverage(
+    priorMonths.map((point) => point.month),
+    history,
+    today,
+  );
   const priorSummary = earnSpendSummary(priorMonths);
   const priorCategoryTotals = new Map<string, number>();
   for (const row of priorCategories) {
@@ -249,6 +290,8 @@ export async function spendingAnalysis(
     income: priorSummary.income,
     netCashFlow: priorSummary.afterContributions,
     activeMonths: priorSummary.activeMonths,
+    coverage: priorCoverage,
+    comparable: completeCoverage(coverage) && completeCoverage(priorCoverage),
     categories: [...priorCategoryTotals].map(([id, amount]) => ({
       id,
       amount,
@@ -283,13 +326,31 @@ export async function spendingAnalysis(
     from,
     to,
     months,
+    coverage,
     categories,
-    merchants,
+    merchants: merchantRows.flatMap((row) =>
+      row.category_id === null
+        ? []
+        : [{ ...row, category_id: row.category_id }],
+    ),
+    merchantTotals: merchantRows.flatMap(({ category_id, ...row }) =>
+      category_id === null ? [row] : [],
+    ),
     ...contributions,
     previousYear,
     budgets,
   };
 }
+
+// Use the journal's shares for booked spending, including its uncategorized
+// remainder. Pending payments and other kinds keep their stored classifications.
+export const reportAllocations = `(
+  SELECT category_id,amount,source FROM ledger_allocations
+  WHERE transaction_id=t.id AND t.status='BOOK' AND t.kind IN ('expense','refund')
+  UNION ALL
+  SELECT category_id,amount,source FROM allocations
+  WHERE transaction_id=t.id AND (t.status<>'BOOK' OR t.kind NOT IN ('expense','refund'))
+)`;
 
 export function transactionFilters(
   params: URLSearchParams,
@@ -313,10 +374,14 @@ export function transactionFilters(
   if (params.get("account")) add("t.account_id::text=?", params.get("account"));
   if (params.get("category"))
     add(
-      "EXISTS(SELECT 1 FROM allocations ca WHERE ca.transaction_id=t.id AND ca.category_id=?)",
+      `EXISTS(SELECT 1 FROM ${reportAllocations} ca WHERE ca.category_id=?)`,
       params.get("category"),
     );
-  if (params.get("kind")) add("t.kind=?", params.get("kind"));
+  if (params.get("kind") === "spending")
+    conditions.push("t.kind IN ('expense','refund')");
+  else if (params.get("kind")) add("t.kind=?", params.get("kind"));
+  if (params.has("merchantGroup"))
+    add("merchant_name(t.merchant)=?", params.get("merchantGroup"));
   if (params.get("status")) add("t.status=?", params.get("status"));
   if (params.get("search"))
     add(
@@ -349,10 +414,17 @@ export function transactionFilters(
     conditions.push(transactionNeedsReviewSql(requireReceipts));
   return { where: conditions.join(" AND "), values };
 }
-export async function transactionList(params: URLSearchParams, db: DB = pool) {
+export async function transactionReportFilters(
+  params: URLSearchParams,
+  db: DB = pool,
+) {
   const requireReceipts =
     params.get("review") === "true" ? await receiptReviewRequired(db) : true;
-  const { where, values } = transactionFilters(params, requireReceipts);
+  return transactionFilters(params, requireReceipts);
+}
+
+export async function transactionList(params: URLSearchParams, db: DB = pool) {
+  const { where, values } = await transactionReportFilters(params, db);
   // Totals cover booked payments only, matching Overview. With a category
   // filter, the category's share of split payments is totalled separately.
   const category = params.get("category");
@@ -361,7 +433,7 @@ export async function transactionList(params: URLSearchParams, db: DB = pool) {
       coalesce(sum(t.amount) FILTER (WHERE t.status='BOOK'),0)::bigint AS booked_total,
       ${
         category
-          ? `coalesce(sum((SELECT sum(ca.amount) FROM allocations ca WHERE ca.transaction_id=t.id AND ca.category_id=$${values.length + 1})) FILTER (WHERE t.status='BOOK'),0)::bigint`
+          ? `coalesce(sum((SELECT sum(ca.amount) FROM ${reportAllocations} ca WHERE ca.category_id=$${values.length + 1})) FILTER (WHERE t.status='BOOK'),0)::bigint`
           : "NULL::bigint"
       } AS category_total
     FROM transactions t WHERE ${where}`,
@@ -372,7 +444,7 @@ export async function transactionList(params: URLSearchParams, db: DB = pool) {
     page = Math.max(1, Number(params.get("page")) || 1);
   const rows = await query(
     `SELECT t.id,t.account_id,t.amount,t.currency,t.kind,t.status,t.booked_at,t.merchant,merchant_name(t.merchant) AS merchant_group,t.description,t.manual,t.note,t.receipt_not_required,COALESCE(NULLIF(a.nickname,''),a.name) AS account_name,a.source,
-    coalesce((SELECT jsonb_agg(jsonb_build_object('category_id',al.category_id,'name',c.name,'color',c.color,'amount',al.amount,'source',al.source)) FROM allocations al JOIN categories c ON c.id=al.category_id WHERE al.transaction_id=t.id),'[]') AS allocations,
+    coalesce((SELECT jsonb_agg(jsonb_build_object('category_id',al.category_id,'name',c.name,'color',c.color,'amount',al.amount,'source',al.source)) FROM ${reportAllocations} al JOIN categories c ON c.id=al.category_id),'[]') AS allocations,
     (SELECT count(*)::int FROM receipt_payments p WHERE p.transaction_id=t.id) AS receipt_count FROM transactions t JOIN accounts a ON a.id=t.account_id
     WHERE ${where} ORDER BY t.booked_at DESC,t.created_at DESC,t.id DESC LIMIT $${values.length + 1} OFFSET $${values.length + 2}`,
     [...values, limit, (page - 1) * limit],
@@ -387,6 +459,36 @@ export async function transactionList(params: URLSearchParams, db: DB = pool) {
     categoryTotal: count.category_total,
   };
 }
+// The product report and item CSV both filter individual item rows.
+export function receiptItemFilters(
+  params: URLSearchParams,
+  window?: { from: string; to: string } | null,
+) {
+  const conditions = ["r.status<>'duplicate'"];
+  const values: unknown[] = [];
+  const add = (condition: string, value: string) => {
+    values.push(value);
+    conditions.push(condition.replace(/\?/g, `$${values.length}`));
+  };
+  if (params.get("currency")) add("r.currency=?", params.get("currency")!);
+  if (window) {
+    add("r.purchased_at>=?", window.from);
+    add("r.purchased_at<?", window.to);
+  }
+  if (params.get("from"))
+    add("r.purchased_at>=?", validDate(params.get("from")!));
+  if (params.get("to")) add("r.purchased_at<=?", validDate(params.get("to")!));
+  if (params.get("category")) add("ri.category_id=?", params.get("category")!);
+  if (params.get("retailer")) add("r.retailer=?", params.get("retailer")!);
+  const search = params.get("search")?.trim();
+  if (search)
+    add(
+      "(ri.description ILIKE ? OR coalesce(r.merchant,'') ILIKE ?)",
+      `%${search.slice(0, 200)}%`,
+    );
+  return { where: conditions.join(" AND "), values };
+}
+
 const receiptColumns = `SELECT r.*,coalesce((SELECT sum(p.amount)::bigint FROM receipt_payments p WHERE p.receipt_id=r.id),0) AS linked_amount,
     (SELECT count(*)::int FROM receipt_items ri WHERE ri.receipt_id=r.id) AS item_count FROM receipts r`;
 const RECEIPT_STATUSES = new Set([

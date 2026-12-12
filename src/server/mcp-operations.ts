@@ -50,12 +50,21 @@ const transactionKind = z.enum([
   "pension",
 ]);
 
-export const transactionQuery = {
-  ...reportFilters,
+const transactionExportQuery = {
+  currency,
+  ...dateRange,
+  search,
   month,
   account: id.optional().describe("Account ID from get_app_state."),
   category: identifier.optional(),
-  kind: transactionKind.optional(),
+  kind: z
+    .union([transactionKind, z.literal("spending")])
+    .optional()
+    .describe("Spending matches expenses and refunds."),
+  merchantGroup: z
+    .string()
+    .optional()
+    .describe("Exact displayed merchant group, including aliases."),
   status: z
     .enum(["BOOK", "PDNG"])
     .optional()
@@ -68,6 +77,11 @@ export const transactionQuery = {
     .describe("Maximum absolute amount in major units."),
   receipt: z.enum(["missing", "not_required", "linked"]).optional(),
   review: z.boolean().optional(),
+};
+
+export const transactionQuery = {
+  ...transactionExportQuery,
+  page,
   limit: z.number().int().min(1).max(100).optional(),
 };
 
@@ -398,9 +412,10 @@ const operations = [
   read(
     "export_csv",
     "export",
-    "Export transactions, category allocations, or receipt items as a CSV file.",
+    "Download all matching rows as CSV, without pagination. Expenses use transaction filters. Allocations use booked transactions and export only the requested category share of a split. Items accept only currency, month, inclusive from/to by purchase date, category, retailer and search across item descriptions or receipt merchants.",
     {
-      ...transactionQuery,
+      ...transactionExportQuery,
+      retailer: retailer.optional().describe("Item exports only."),
       type: z.enum(["expenses", "allocations", "items"]).optional(),
     },
   ),

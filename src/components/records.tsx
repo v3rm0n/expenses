@@ -56,6 +56,7 @@ import {
 export function TransactionsView({ context: ctx }: { context: AppContext }) {
   const searchParams = useSearchParams();
   const search = searchParams.get("search") || "",
+    merchantGroup = searchParams.get("merchantGroup"),
     category = searchParams.get("category") || "",
     account = searchParams.get("account") || "",
     kind = searchParams.get("kind") || "",
@@ -84,6 +85,7 @@ export function TransactionsView({ context: ctx }: { context: AppContext }) {
         ? {}
         : { month: ctx.month }),
     ...(search ? { search } : {}),
+    ...(merchantGroup !== null ? { merchantGroup } : {}),
     ...(category ? { category } : {}),
     ...(account ? { account } : {}),
     ...(kind ? { kind } : {}),
@@ -153,7 +155,19 @@ export function TransactionsView({ context: ctx }: { context: AppContext }) {
         ctx.state.accounts.find((row) => row.id === account)?.name ||
         account,
     },
-    { key: "kind", value: kind, label: kind.replaceAll("_", " ") },
+    {
+      key: "kind",
+      value: kind,
+      label:
+        kind === "spending"
+          ? "Expenses and refunds"
+          : kind.replaceAll("_", " "),
+    },
+    {
+      key: "merchantGroup",
+      value: merchantGroup === null ? "" : "active",
+      label: merchantGroup || "Unknown merchant",
+    },
     {
       key: "receipt",
       value: receipt,
@@ -171,6 +185,7 @@ export function TransactionsView({ context: ctx }: { context: AppContext }) {
     updateQuery(
       {
         category: "",
+        merchantGroup: "",
         account: "",
         kind: "",
         receipt: "",
@@ -290,6 +305,7 @@ export function TransactionsView({ context: ctx }: { context: AppContext }) {
               >
                 <option value="">All types</option>
                 {[
+                  ["spending", "Expenses and refunds"],
                   ["expense", "Expense"],
                   ["income", "Income"],
                   ["refund", "Refund"],
@@ -384,6 +400,7 @@ export function TransactionsView({ context: ctx }: { context: AppContext }) {
                     (
                       {
                         category: "Category",
+                        merchantGroup: "Merchant",
                         account: "Account",
                         kind: "Type",
                         receipt: "Receipt",

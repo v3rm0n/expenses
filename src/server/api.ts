@@ -67,10 +67,10 @@ import {
   receiptList,
   nextReviewReceiptId,
   receiptPage,
-  transactionFilters,
   transactionList,
   dateWindow,
 } from "./reporting";
+import { exportCsv } from "./csv-export";
 import { productAnalytics } from "./product-analytics";
 import {
   availableBanks,
@@ -106,7 +106,7 @@ import {
   refreshReceiptAllocations,
   replaceAllocations,
 } from "./ledger";
-import { decimalMoney, parseMoney, validDate } from "../lib/money";
+import { parseMoney, validDate } from "../lib/money";
 import {
   matchingRule,
   contributionCategory,
@@ -1525,100 +1525,4 @@ export async function boundedBody(
     chunks.push(value);
   }
   return Buffer.concat(chunks);
-}
-async function exportCsv(params: URLSearchParams) {
-  const type = params.get("type") || "expenses";
-  if (!["expenses", "allocations", "items"].includes(type))
-    throw new AppError("Choose an export type.");
-  const values: unknown[] = [],
-    conditions: string[] = [];
-  const add = (sql: string, value: unknown) => {
-    values.push(value);
-    conditions.push(sql.replace("?", `$${values.length}`));
-  };
-  const alias = type === "items" ? "r" : "t",
-    date = type === "items" ? "purchased_at" : "booked_at";
-  if (type === "items" && params.get("currency"))
-    add(`${alias}.currency=?`, currencyInput.parse(params.get("currency")));
-  if (type === "items" && params.get("month")) {
-    const window = dateWindow(params.get("month")!);
-    add(`${alias}.${date}>=?`, window.from);
-    add(`${alias}.${date}<?`, window.to);
-  }
-  const filters = transactionFilters(params);
-  let rows;
-  if (type === "items")
-    rows = await query(
-      `SELECT r.purchased_at AS date,r.merchant,r.currency,i.description,i.quantity,i.unit,i.amount,c.name AS category FROM receipt_items i JOIN receipts r ON r.id=i.receipt_id JOIN categories c ON c.id=i.category_id WHERE r.status<>'duplicate' ${conditions.length ? `AND ${conditions.join(" AND ")}` : ""} ORDER BY date,i.position`,
-      values,
-    );
-  else if (type === "allocations")
-    rows = await query(
-      `SELECT t.booked_at AS date,t.merchant,t.currency,t.kind,a.amount,c.name AS category,a.source FROM allocations a JOIN transactions t ON t.id=a.transaction_id JOIN categories c ON c.id=a.category_id WHERE t.status='BOOK' AND ${filters.where} ORDER BY date,t.created_at,t.id`,
-      filters.values,
-    );
-  else
-    rows = await query(
-      `SELECT t.booked_at AS date,t.merchant,t.description,t.currency,t.amount,t.kind,t.status,t.note FROM transactions t WHERE ${filters.where} ORDER BY date,t.created_at,t.id`,
-      filters.values,
-    );
-  const columns =
-    type === "items"
-      ? [
-          "date",
-          "merchant",
-          "currency",
-          "description",
-          "quantity",
-          "unit",
-          "amount",
-          "category",
-        ]
-      : type === "allocations"
-        ? [
-            "date",
-            "merchant",
-            "currency",
-            "kind",
-            "amount",
-            "category",
-            "source",
-          ]
-        : [
-            "date",
-            "merchant",
-            "description",
-            "currency",
-            "amount",
-            "kind",
-            "status",
-            "note",
-          ];
-  const escape = (value: unknown, numeric = false) => {
-    let text = String(value ?? "");
-    if (!numeric && /^[=+\-@\t\r]/.test(text)) text = `'${text}`;
-    return `"${text.replace(/"/g, '""')}"`;
-  };
-  const csv = [
-    columns.join(","),
-    ...rows.map((row) =>
-      columns
-        .map((column) =>
-          escape(
-            column === "amount"
-              ? decimalMoney(row.amount, row.currency)
-              : row[column],
-            column === "amount",
-          ),
-        )
-        .join(","),
-    ),
-  ].join("\r\n");
-  return new NextResponse(csv, {
-    headers: {
-      "Content-Type": "text/csv; charset=utf-8",
-      "Content-Disposition": `attachment; filename="expenses-${type}.csv"`,
-      "Cache-Control": "private, no-store",
-    },
-  });
 }

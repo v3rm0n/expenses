@@ -799,6 +799,16 @@ try {
           );
         };
         await add("alias-first", "Test Branch One", -1000);
+        await transaction(async (db) => {
+          await db.query(
+            `UPDATE allocations SET amount=700 WHERE transaction_id=(SELECT id FROM transactions WHERE account_id=$1 AND source_key='alias-first')`,
+            [account.id],
+          );
+          await db.query(
+            `INSERT INTO allocations SELECT id,'gifts',300,'manual' FROM transactions WHERE account_id=$1 AND source_key='alias-first'`,
+            [account.id],
+          );
+        });
         await add("alias-second", "Test Branch Two", -2000);
         const group = await saveMerchantGroup({
           name: "Test Company",
@@ -817,23 +827,85 @@ try {
           report.merchants.find((row) => row.merchant === "Test Company"),
           { merchant: "Test Company", amount: 3300, count: 4 },
         );
+        await add("alias-similar", "Test Company Mart", -120);
+        await query(
+          `UPDATE transactions SET note='Test Company' WHERE account_id=$1 AND source_key='alias-unrelated'`,
+          [account.id],
+        );
+        await query(
+          `INSERT INTO transactions(account_id,source_key,amount,kind,status,booked_at,merchant,currency)
+          VALUES ($1,'alias-income',400,'income','BOOK','2038-01-15','Test Company','EUR'),
+                 ($1,'alias-pending',-320,'expense','PDNG','2038-01-15','Test Company','EUR')`,
+          [account.id],
+        );
         const analysis = await spendingAnalysis("2038-01", "EUR", 1);
-        assert.equal(
-          analysis.merchants.find((row) => row.merchant === "Test Company")
-            ?.amount,
-          3300,
-        );
-        const filtered = await transactionList(
-          new URLSearchParams({ search: "Test Company", account: account.id }),
-        );
-        assert.equal(filtered.count, 4);
+        const { merchantProfile, transactionsDrillThroughUrl } =
+          await import("../src/lib/spending-analysis");
+        const merchant = "Test Company";
+        const profile = merchantProfile(analysis, merchant);
+        assert.equal(profile.totalSpend, 3300);
+        assert.equal(profile.transactionCount, 4);
+        assert.equal(profile.averagePurchase, 825);
+        assert.deepEqual(profile.monthly, [
+          { month: "2038-01", amount: 3300, count: 4 },
+        ]);
+        const drill = (category?: string, exact = true) =>
+          new URL(
+            transactionsDrillThroughUrl({
+              from: analysis.from,
+              to: analysis.to,
+              currency: analysis.currency,
+              selectedMonth: "2038-01",
+              merchant: exact ? merchant : undefined,
+              category,
+            }),
+            "http://localhost",
+          ).searchParams;
+        const filtered = await transactionList(drill());
+        assert.equal(filtered.count, profile.transactionCount);
+        assert.equal(-filtered.bookedTotal, profile.totalSpend);
         assert.ok(
           filtered.rows.every(
             (row) =>
-              row.merchant_group === "Test Company" &&
-              row.merchant !== "Test Company",
+              row.merchant_group === merchant && row.merchant !== merchant,
           ),
         );
+        const grocery = merchantProfile(
+          analysis,
+          merchant,
+          "2038-01",
+          "groceries",
+        );
+        const groceryList = await transactionList(drill("groceries"));
+        assert.equal(groceryList.count, grocery.transactionCount);
+        assert.equal(groceryList.categoryTotal, grocery.totalSpend);
+        assert.equal(grocery.totalSpend, 3000);
+        await query(
+          `INSERT INTO transactions(account_id,source_key,amount,kind,status,booked_at,merchant,currency)
+          VALUES ($1,'alias-remainder',-400,'expense','BOOK','2038-01-15','Test Branch One','EUR')`,
+          [account.id],
+        );
+        const withRemainder = await spendingAnalysis("2038-01", "EUR", 1);
+        const uncategorized = merchantProfile(
+          withRemainder,
+          merchant,
+          "2038-01",
+          "uncategorized",
+        );
+        const uncategorizedList = await transactionList(drill("uncategorized"));
+        assert.equal(uncategorized.transactionCount, 1);
+        assert.equal(uncategorizedList.count, uncategorized.transactionCount);
+        assert.equal(uncategorizedList.categoryTotal, uncategorized.totalSpend);
+        await query(
+          "DELETE FROM transactions WHERE account_id=$1 AND source_key='alias-remainder'",
+          [account.id],
+        );
+        const periodList = await transactionList(drill(undefined, false));
+        assert.equal(periodList.count, 6);
+        const freeText = await transactionList(
+          new URLSearchParams({ search: merchant, account: account.id }),
+        );
+        assert.equal(freeText.count, 8);
         const originalSearch = await transactionList(
           new URLSearchParams({ search: "Branch One", account: account.id }),
         );
@@ -890,6 +962,31 @@ try {
         await query("DELETE FROM transactions WHERE account_id=$1", [
           account.id,
         ]);
+        await query("DELETE FROM accounts WHERE id=$1", [account.id]);
+      }
+    },
+  );
+  await check(
+    "year-over-year history coverage distinguishes a zero month from a gap before import",
+    async () => {
+      const [account] = await query(
+        `INSERT INTO accounts(identification_hash,name,currency,history_from,history_to)
+      VALUES('coverage-test','Coverage test','SEK','2023-02-01','2024-03-31') RETURNING id`,
+      );
+      try {
+        const feb = await spendingAnalysis("2024-02", "SEK", 1);
+        assert.equal(feb.months[0].spending, 0);
+        assert.equal(feb.previousYear?.activeMonths, 0);
+        assert.equal(feb.previousYear?.comparable, true);
+        assert.equal(feb.coverage[0].coveredDays, 29);
+        assert.equal(feb.previousYear?.coverage[0].coveredDays, 28);
+        const quarter = await spendingAnalysis("2024-03", "SEK", 3);
+        assert.equal(quarter.previousYear?.comparable, false);
+        assert.deepEqual(
+          quarter.previousYear?.coverage.map((month) => month.coveredDays),
+          [0, 28, 31],
+        );
+      } finally {
         await query("DELETE FROM accounts WHERE id=$1", [account.id]);
       }
     },
@@ -5161,6 +5258,149 @@ KUUPÄEV: 02.10.2026`;
         });
         assert.equal(exported.structuredContent?.mimeType, "text/csv");
         assert.ok(exported.content[0].type === "resource");
+        const exportSchema = tools.find((tool) => tool.name === "export_csv")
+          ?.inputSchema.properties;
+        assert.ok(exportSchema?.retailer);
+        assert.equal(exportSchema?.page, undefined);
+        assert.equal(exportSchema?.limit, undefined);
+
+        const csv = async (args: Record<string, unknown>) => {
+          const result = await call("export_csv", args);
+          assert.equal(
+            result.isError,
+            undefined,
+            JSON.stringify(result.content),
+          );
+          const [content] = result.content;
+          assert.equal(content.type, "resource");
+          assert.ok(content.type === "resource" && "text" in content.resource);
+          return content.resource.text.split("\r\n").slice(1);
+        };
+        const itemsArgs = {
+          from: "2026-05-01",
+          to: "2026-05-31",
+          currency: "NOK",
+          category: "groceries",
+          search: "Boundary Tea",
+        };
+        const receipts = await query(
+          `INSERT INTO receipts(file_hash,filename,content_type,storage_path,merchant,purchased_at,currency,total,status)
+          SELECT 'export-test-'||d,d||'.txt','text/plain','synthetic','Market',d::date,'NOK',total,status
+          FROM (VALUES ('2026-04-30',100,'ready'),('2026-05-01',300,'ready'),
+            ('2026-05-31',900,'ready'),('2026-06-01',100,'ready')) x(d,total,status)
+          RETURNING id,purchased_at`,
+        );
+        for (const receipt of receipts) {
+          await query(
+            `INSERT INTO receipt_items(receipt_id,position,description,quantity,unit,amount,category_id)
+            VALUES($1,1,'Boundary Tea','1','pcs',100,'groceries'),($1,2,'Boundary Tea box','1','pcs',200,'household')`,
+            [receipt.id],
+          );
+        }
+        const { productAnalytics } =
+          await import("../src/server/product-analytics");
+        const product = await productAnalytics(
+          new URLSearchParams({ ...itemsArgs, product: "Boundary Tea" }),
+        );
+        assert.equal(product.totalItems, 2);
+        assert.equal(product.totalSpend, 200);
+        assert.deepEqual(
+          product.detail?.history.map((row) => [
+            row.purchased_at,
+            row.priceStatus,
+          ]),
+          [
+            ["2026-05-01", "observed"],
+            ["2026-05-31", "unvalidated"],
+          ],
+        );
+        assert.equal(product.detail?.summary.priceObservations, 1);
+        const itemRows = await csv({ type: "items", ...itemsArgs });
+        assert.deepEqual(
+          itemRows.map((row) => row.split(",")[0]),
+          ['"2026-05-01"', '"2026-05-31"'],
+        );
+        assert.deepEqual(
+          itemRows.map((row) => row.split(",")[3]),
+          ['"Boundary Tea"', '"Boundary Tea"'],
+        );
+        for (const args of [
+          { type: "items", review: true },
+          { type: "items", page: 1 },
+          { type: "allocations", status: "PDNG" },
+        ])
+          assert.equal((await call("export_csv", args)).isError, true);
+
+        const { receiptReviewRequired, saveReceiptReviewRequired } =
+          await import("../src/server/transaction-review");
+        const previousReview = await receiptReviewRequired();
+        const [account] = await query(
+          `INSERT INTO accounts(identification_hash,name,currency) VALUES('export-fixture','Export fixture','NOK') RETURNING id`,
+        );
+        try {
+          const records = await query(
+            `INSERT INTO transactions(account_id,source_key,amount,kind,status,booked_at,merchant,currency)
+            VALUES($1,'export-split',-1000,'expense','BOOK','2026-05-01','Export split','NOK'),
+                  ($1,'export-uncategorized',-600,'expense','BOOK','2026-05-31','Needs category','NOK'),
+                  ($1,'export-outside',-200,'expense','BOOK','2026-06-01','Outside range','NOK')
+            RETURNING id,source_key`,
+            [account.id],
+          );
+          const split = records.find(
+            (row) => row.source_key === "export-split",
+          );
+          await query(
+            `INSERT INTO allocations VALUES($1,'groceries',700,'manual'),($1,'gifts',300,'manual')`,
+            [split?.id],
+          );
+          await saveReceiptReviewRequired(false);
+          const range = {
+            account: account.id,
+            currency: "NOK",
+            from: "2026-05-01",
+            to: "2026-05-31",
+          };
+          const expected = await successful("list_transactions", {
+            ...range,
+            review: true,
+          });
+          const reviewRows = await csv({ ...range, review: true });
+          assert.equal(expected.count, 1);
+          assert.deepEqual(
+            reviewRows.map((row) => row.split(",")[1]),
+            ['"Needs category"'],
+          );
+          const category = await successful("list_transactions", {
+            ...range,
+            kind: "spending",
+            category: "groceries",
+          });
+          const allocationRows = await csv({
+            type: "allocations",
+            ...range,
+            kind: "spending",
+            category: "groceries",
+          });
+          assert.equal(category.categoryTotal, 700);
+          assert.equal(allocationRows.length, 1);
+          assert.match(allocationRows[0], /"7.00","Groceries"/);
+          const remainder = await csv({
+            type: "allocations",
+            ...range,
+            category: "uncategorized",
+          });
+          assert.equal(remainder.length, 1);
+          assert.match(remainder[0], /"6.00","Uncategorized"/);
+        } finally {
+          await saveReceiptReviewRequired(previousReview);
+          await query(
+            "DELETE FROM receipts WHERE file_hash LIKE 'export-test-%'",
+          );
+          await query("DELETE FROM transactions WHERE account_id=$1", [
+            account.id,
+          ]);
+          await query("DELETE FROM accounts WHERE id=$1", [account.id]);
+        }
       } finally {
         if (ownerSeeded) await query("DELETE FROM owner WHERE id=1");
         await client.close();

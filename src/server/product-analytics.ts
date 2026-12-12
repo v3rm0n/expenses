@@ -1,5 +1,5 @@
 import { query, type DB, pool } from "./db";
-import { periodWindow } from "./reporting";
+import { periodWindow, receiptItemFilters } from "./reporting";
 import { AppError } from "./errors";
 import { currencyScale, validDate } from "../lib/money";
 import {
@@ -20,48 +20,21 @@ export function productAnalyticsFilters(params: URLSearchParams) {
   const currency = (params.get("currency") || "EUR").toUpperCase();
   currencyScale(currency);
 
-  const conditions = [
-    "r.status<>'duplicate'",
-    "r.purchased_at IS NOT NULL",
-    "r.currency=$1",
-  ];
-  const values: unknown[] = [currency];
-  const add = (condition: string, value: unknown) => {
-    values.push(value);
-    conditions.push(condition.replace(/\?/g, `$${values.length}`));
-  };
-
-  let from: string | null = null;
-  let to: string | null = null;
-
-  if (params.get("from") || params.get("to")) {
-    if (params.get("from")) {
-      from = validDate(params.get("from")!);
-      add("r.purchased_at>=?", from);
-    }
-    if (params.get("to")) {
-      to = validDate(params.get("to")!);
-      add("r.purchased_at<=?", to);
-    }
-  } else if (params.get("month")) {
-    const months = params.has("months") ? Number(params.get("months")) : 6;
-    const window = periodWindow(params.get("month")!, months);
-    from = window.from;
-    to = window.to;
-    add("r.purchased_at>=?", window.from);
-    add("r.purchased_at<?", window.to);
-  }
-
-  if (params.get("category")) add("ri.category_id=?", params.get("category"));
-  if (params.get("retailer")) add("r.retailer=?", params.get("retailer"));
-
-  const search = params.get("search")?.trim();
-  if (search) {
-    add(
-      "(ri.description ILIKE ? OR coalesce(r.merchant,'') ILIKE ?)",
-      `%${search.slice(0, 200)}%`,
-    );
-  }
+  const explicitFrom = params.get("from");
+  const explicitTo = params.get("to");
+  const month = params.get("month");
+  const window =
+    !explicitFrom && !explicitTo && month
+      ? periodWindow(
+          month,
+          params.has("months") ? Number(params.get("months")) : 6,
+        )
+      : null;
+  const from = explicitFrom ? validDate(explicitFrom) : (window?.from ?? null);
+  const to = explicitTo ? validDate(explicitTo) : (window?.to ?? null);
+  const itemParams = new URLSearchParams(params);
+  itemParams.set("currency", currency);
+  const { where, values } = receiptItemFilters(itemParams, window);
 
   const rawSort = (params.get("sort") || "spend") as ProductAnalyticsSort;
   if (!ALLOWED_SORTS.has(rawSort))
@@ -73,7 +46,7 @@ export function productAnalyticsFilters(params: URLSearchParams) {
     : 50;
 
   return {
-    where: conditions.join(" AND "),
+    where: `r.purchased_at IS NOT NULL AND ${where}`,
     values,
     currency,
     from,
@@ -104,7 +77,11 @@ export async function productAnalytics(
       ri.category_id,
       c.name AS category_name,
       c.color AS category_color,
-      ri.position
+      ri.position,
+      (r.status IN ('ready','matched') AND r.total IS NOT NULL AND
+        r.total=(SELECT sum(all_items.amount) FROM receipt_items all_items WHERE all_items.receipt_id=r.id)
+      ) AS "priceValidated",
+      coalesce(r.total<0,false) AS "refundReceipt"
     FROM receipt_items ri
     JOIN receipts r ON r.id=ri.receipt_id
     JOIN categories c ON c.id=ri.category_id

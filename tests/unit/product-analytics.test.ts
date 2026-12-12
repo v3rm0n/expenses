@@ -145,7 +145,7 @@ describe("aggregateProducts and buildProductDetail", () => {
     // Single-purchase item has null priceChangePct
     const bread = result.products[2];
     expect(bread.priceChangePct).toBeNull();
-    expect(bread.averagePrice).toBe(350);
+    expect(bread.averagePrice).toBeNull();
   });
 
   it("supports sorting by purchase count and price change and honors limit", () => {
@@ -177,7 +177,7 @@ describe("aggregateProducts and buildProductDetail", () => {
       {
         retailer: "coop",
         purchaseCount: 1,
-        totalSpend: 440,
+        priceBasis: "item",
         averagePrice: 220,
         minPrice: 220,
         maxPrice: 220,
@@ -186,7 +186,7 @@ describe("aggregateProducts and buildProductDetail", () => {
       {
         retailer: "rimi",
         purchaseCount: 2,
-        totalSpend: 450,
+        priceBasis: "item",
         averagePrice: 225,
         minPrice: 200,
         maxPrice: 250,
@@ -196,6 +196,79 @@ describe("aggregateProducts and buildProductDetail", () => {
 
     expect(buildProductDetail(sampleRows, "nonexistent")).toBeNull();
   });
+});
+
+it("keeps refunds and discounts in net spend but out of purchases and prices", () => {
+  const tea = { ...sampleRows[0], description: "Tea", amount: 200 };
+  const rows = [
+    tea,
+    { ...tea, purchased_at: "2026-02-01", amount: -200, refundReceipt: true },
+    { ...tea, description: "Soodustus · Tea", amount: -30 },
+    {
+      ...tea,
+      description: "Refund adjustment",
+      amount: 10,
+      refundReceipt: true,
+    },
+  ];
+  const result = aggregateProducts(rows);
+  expect(result.totalSpend).toBe(-20);
+  expect(result.products.find((row) => row.key === "tea")).toMatchObject({
+    purchaseCount: 1,
+    totalSpend: -30,
+    averagePrice: 200,
+    priceChangePct: null,
+  });
+  const detail = buildProductDetail(rows, "Tea")!;
+  expect(detail.history.map((point) => point.unitPrice)).toEqual([
+    200,
+    null,
+    null,
+  ]);
+  expect(detail.retailers[0]).toMatchObject({
+    purchaseCount: 1,
+    latestPrice: 200,
+  });
+});
+
+it("normalizes equivalent weight units while keeping counts, unknown units, and unvalidated prices apart", () => {
+  const tea = { ...sampleRows[0], description: "Tea" };
+  const detail = buildProductDetail(
+    [
+      { ...tea, quantity: "500", unit: "g", amount: 300 },
+      { ...tea, quantity: "1", unit: "kg", amount: 550, retailer: "coop" },
+      { ...tea, quantity: "1", unit: "tk", amount: 400 },
+      { ...tea, quantity: null, unit: "pcs", amount: 700 },
+      { ...tea, quantity: "1", unit: null, amount: 15 },
+      { ...tea, amount: 1, priceValidated: false },
+    ],
+    "tea",
+  )!;
+  expect(detail.summary).toMatchObject({
+    purchaseCount: 6,
+    priceObservations: 3,
+    averagePrice: null,
+    priceChangePct: null,
+  });
+  expect(detail.history.map((point) => point.priceStatus)).toEqual([
+    "observed",
+    "observed",
+    "observed",
+    "unknown-unit",
+    "unknown-unit",
+    "unvalidated",
+  ]);
+  expect(
+    detail.retailers.map((store) => [
+      store.retailer,
+      store.priceBasis,
+      store.averagePrice,
+    ]),
+  ).toEqual([
+    ["rimi", "item", 400],
+    ["coop", "kg", 550],
+    ["rimi", "kg", 600],
+  ]);
 });
 
 describe("receiptFilters SQL builder", () => {

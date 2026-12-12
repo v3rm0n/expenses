@@ -15,6 +15,43 @@ export type MonthlyTotals = {
   pension: number;
 };
 
+type DateRange = { from: string; to: string };
+
+export type MonthCoverage = DateRange & {
+  month: string;
+  coveredDays: number;
+  totalDays: number;
+};
+
+// History ranges have inclusive end dates. The current day is still in progress.
+export function monthlyCoverage(
+  months: string[],
+  history: DateRange[],
+  today: string,
+): MonthCoverage[] {
+  return months.map((month) => {
+    const { from, to } = monthInclusiveRange(month);
+    const totalDays = Number(to.slice(-2));
+    let coveredDays = 0;
+    for (let day = 1; day <= totalDays; day++) {
+      const date = `${month}-${String(day).padStart(2, "0")}`;
+      if (
+        date < today &&
+        history.some((range) => range.from <= date && date <= range.to)
+      )
+        coveredDays++;
+    }
+    return { month, from, to, coveredDays, totalDays };
+  });
+}
+
+export function completeCoverage(coverage: MonthCoverage[]) {
+  return (
+    coverage.length > 0 &&
+    coverage.every((month) => month.coveredDays === month.totalDays)
+  );
+}
+
 export type PreviousYearSummary = {
   from: string;
   to: string;
@@ -22,6 +59,8 @@ export type PreviousYearSummary = {
   income: number;
   netCashFlow: number;
   activeMonths: number;
+  coverage: MonthCoverage[];
+  comparable: boolean;
   categories: Array<{
     id: string;
     amount: number;
@@ -86,6 +125,7 @@ export type SpendingAnalysis = {
   from: string;
   to: string;
   months: MonthlyTotals[];
+  coverage: MonthCoverage[];
   investment: Contributions;
   pension: Contributions;
   categories: Array<{
@@ -102,9 +142,21 @@ export type SpendingAnalysis = {
     amount: number;
     count: number;
   }>;
+  merchantTotals: Array<{
+    month: string;
+    merchant: string;
+    amount: number;
+    count: number;
+  }>;
   previousYear?: PreviousYearSummary;
   budgets?: MonthlyCategoryBudget[];
 };
+
+function scopedMerchants(data: SpendingAnalysis, category: string) {
+  return category
+    ? data.merchants.filter((row) => row.category_id === category)
+    : data.merchantTotals;
+}
 
 export function analysisBreakdown(
   data: SpendingAnalysis,
@@ -122,9 +174,8 @@ export function analysisBreakdown(
     categories.set(row.id, total);
   }
   const merchants = new Map<string, { amount: number; count: number }>();
-  for (const row of data.merchants) {
+  for (const row of scopedMerchants(data, category)) {
     if (month && row.month !== month) continue;
-    if (category && row.category_id !== category) continue;
     const current = merchants.get(row.merchant) || { amount: 0, count: 0 };
     current.amount += row.amount;
     current.count += row.count ?? 0;
@@ -208,6 +259,7 @@ export type YoYInput = {
 
 export type YoYPriorInput = YoYInput & {
   activeMonths?: number;
+  comparable?: boolean;
 };
 
 export type YoYComparison = {
@@ -228,7 +280,13 @@ export function yoyComparison(
   current: YoYInput,
   prior: YoYPriorInput | null | undefined,
 ): YoYComparison {
-  if (!prior || (prior.activeMonths !== undefined && prior.activeMonths <= 0)) {
+  if (
+    !prior ||
+    !(
+      prior.comparable ??
+      (prior.activeMonths === undefined || prior.activeMonths > 0)
+    )
+  ) {
     return {
       hasPriorData: false,
       spending: null,
@@ -522,15 +580,12 @@ export function merchantProfile(
   selectedMonth = "",
   category = "",
 ): MerchantProfile {
+  const rows = scopedMerchants(data, category);
   const monthly = data.months.map((point) => {
     let amount = 0;
     let count = 0;
-    for (const row of data.merchants) {
-      if (
-        row.merchant === merchant &&
-        row.month === point.month &&
-        (!category || row.category_id === category)
-      ) {
+    for (const row of rows) {
+      if (row.merchant === merchant && row.month === point.month) {
         amount += row.amount;
         count += row.count ?? 0;
       }
@@ -593,8 +648,10 @@ export function transactionsDrillThroughUrl(options: {
     to: range.to,
     currency: options.currency,
     status: "BOOK",
+    kind: "spending",
   });
   if (options.category) params.set("category", options.category);
-  if (options.merchant) params.set("search", options.merchant);
+  if (options.merchant !== undefined)
+    params.set("merchantGroup", options.merchant);
   return `/transactions?${params.toString()}`;
 }

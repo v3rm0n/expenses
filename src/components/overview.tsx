@@ -15,6 +15,8 @@ import {
   budgetHistorySummary,
   cumulativeCashFlow,
   earnSpendSummary,
+  completeCoverage,
+  type MonthCoverage,
   merchantProfile,
   transactionsDrillThroughUrl,
   trendBaseline,
@@ -54,7 +56,7 @@ export function PeriodOverview({
   );
   const [selectedMonth, setSelectedMonth] = useState("");
   const [category, setCategory] = useState("");
-  const [merchant, setMerchant] = useState("");
+  const [merchant, setMerchant] = useState<string | null>(null);
   const [merchantLimit, setMerchantLimit] = useState(10);
   const [compareYoY, setCompareYoY] = useState(false);
   if (!data)
@@ -82,13 +84,13 @@ export function PeriodOverview({
       : `All ${months} months`;
   const selectMonth = (value: string) => {
     setSelectedMonth(value === selectedMonth ? "" : value);
-    setMerchant("");
+    setMerchant(null);
   };
   const selectCategory = (value: string) => {
     setCategory(value === category ? "" : value);
-    setMerchant("");
+    setMerchant(null);
   };
-  const merchantRows = breakdown.merchants.filter((row) => row.amount !== 0);
+  const merchantRows = breakdown.merchants;
   const selectedMerchant = merchantRows.find(
     (row) => row.merchant === merchant,
   );
@@ -125,14 +127,16 @@ export function PeriodOverview({
           };
         })()
       : null;
+  const priorSelectedMonth = selectedMonth
+    ? `${Number(selectedMonth.slice(0, 4)) - 1}${selectedMonth.slice(4)}`
+    : "";
   const categoryYoY = (() => {
-    if (!compareYoY || !yoy.hasPriorData) return new Map<string, DeltaMetric>();
+    if (!compareYoY) return new Map<string, DeltaMetric>();
     if (!selectedMonth) return yoy.categories;
     if (!data.previousYear?.monthlyCategories)
       return new Map<string, DeltaMetric>();
-    const priorMonthKey = `${Number(selectedMonth.slice(0, 4)) - 1}${selectedMonth.slice(4)}`;
     const priorMonthCategories = data.previousYear.monthlyCategories.filter(
-      (row) => row.month === priorMonthKey,
+      (row) => row.month === priorSelectedMonth,
     );
     return yoyComparison(
       {
@@ -148,7 +152,15 @@ export function PeriodOverview({
         spending: 0,
         income: 0,
         netCashFlow: 0,
-        activeMonths: 1,
+        comparable:
+          completeCoverage(
+            data.coverage.filter((row) => row.month === selectedMonth),
+          ) &&
+          completeCoverage(
+            data.previousYear.coverage.filter(
+              (row) => row.month === priorSelectedMonth,
+            ),
+          ),
         categories: priorMonthCategories.map((row) => ({
           id: row.id,
           amount: row.amount,
@@ -208,10 +220,11 @@ export function PeriodOverview({
             {months === 1 ? "One calendar month" : `${months} calendar months`}{" "}
             ending in the selected month. The current month may be incomplete.
           </p>
-          {compareYoY && !yoy.hasPriorData && (
-            <p className="analysis-yoy-empty" role="status">
-              No booked activity in the previous year for this period.
-            </p>
+          {compareYoY && data.previousYear && (
+            <CoverageNote
+              current={data.coverage}
+              prior={data.previousYear.coverage}
+            />
           )}
         </div>
         <button
@@ -298,7 +311,7 @@ export function PeriodOverview({
             value={selectedMonth}
             onChange={(event) => {
               setSelectedMonth(event.target.value);
-              setMerchant("");
+              setMerchant(null);
             }}
           >
             <option value="">
@@ -318,7 +331,7 @@ export function PeriodOverview({
             value={category}
             onChange={(event) => {
               setCategory(event.target.value);
-              setMerchant("");
+              setMerchant(null);
             }}
           >
             {[
@@ -339,7 +352,7 @@ export function PeriodOverview({
             onClick={() => {
               setSelectedMonth("");
               setCategory("");
-              setMerchant("");
+              setMerchant(null);
             }}
           >
             Reset filters
@@ -360,6 +373,16 @@ export function PeriodOverview({
             title="Where the money goes"
             description={`${periodLabel} · select a category to explore its trend and merchants.`}
           />
+          {compareYoY && selectedMonth && data.previousYear && (
+            <CoverageNote
+              current={data.coverage.filter(
+                (row) => row.month === selectedMonth,
+              )}
+              prior={data.previousYear.coverage.filter(
+                (row) => row.month === priorSelectedMonth,
+              )}
+            />
+          )}
           {breakdown.categories.length ? (
             <>
               <div className="donut-wrap analysis-donut">
@@ -488,7 +511,9 @@ export function PeriodOverview({
                     aria-pressed={merchant === row.merchant}
                     className={`analysis-merchant ${merchant === row.merchant ? "selected" : ""}`}
                     onClick={() =>
-                      setMerchant(row.merchant === merchant ? "" : row.merchant)
+                      setMerchant(
+                        row.merchant === merchant ? null : row.merchant,
+                      )
                     }
                   >
                     <span className="analysis-merchant-heading">
@@ -552,7 +577,7 @@ export function PeriodOverview({
                       </strong>
                     </div>
                     <div>
-                      <span>Avg purchase</span>
+                      <span>Avg net spend / transaction</span>
                       <strong>
                         {selectedMerchantProfile.averagePurchase !== null
                           ? fmt(selectedMerchantProfile.averagePurchase)
@@ -578,7 +603,7 @@ export function PeriodOverview({
                         <strong>{fmt(entry.amount)}</strong>
                         {entry.count > 0 && (
                           <span className="analysis-merchant-month-count">
-                            {entry.count} {entry.count === 1 ? "tx" : "tx"}
+                            {entry.count} tx
                           </span>
                         )}
                       </button>
@@ -850,6 +875,29 @@ export function ContributionHistory({
 
 function formatSignedAmount(value: number, fmt: (amount: number) => string) {
   return value > 0 ? `+${fmt(value)}` : fmt(value);
+}
+
+function CoverageNote({
+  current,
+  prior,
+}: {
+  current: MonthCoverage[];
+  prior: MonthCoverage[];
+}) {
+  const describe = (period: MonthCoverage[]) => {
+    const covered = period.reduce((sum, month) => sum + month.coveredDays, 0);
+    const days = period.reduce((sum, month) => sum + month.totalDays, 0);
+    return `${period[0].from} – ${period[period.length - 1].to} (${covered}/${days} days covered)`;
+  };
+  if (!current.length || !prior.length) return null;
+  const complete = completeCoverage(current) && completeCoverage(prior);
+  return (
+    <p className="analysis-yoy-empty" role="status">
+      {describe(current)} vs {describe(prior)}.
+      {!complete &&
+        " Incomplete history or period still in progress. Changes are shown only for fully covered periods."}
+    </p>
+  );
 }
 
 function YoYDelta({

@@ -11,6 +11,8 @@ export type ProductPurchaseRow = {
   category_name: string;
   category_color: string;
   position?: number;
+  priceValidated?: boolean;
+  refundReceipt?: boolean;
 };
 
 export type ProductAnalyticsSort = "spend" | "count" | "change";
@@ -20,14 +22,16 @@ export type ProductSummary = {
   name: string;
   totalSpend: number;
   purchaseCount: number;
-  averagePrice: number;
-  minPrice: number;
-  maxPrice: number;
-  earliestPrice: number;
-  latestPrice: number;
+  averagePrice: number | null;
+  minPrice: number | null;
+  maxPrice: number | null;
+  earliestPrice: number | null;
+  latestPrice: number | null;
   priceChangePct: number | null;
-  firstPurchasedAt: string;
-  lastPurchasedAt: string;
+  priceBasis: PriceBasis | null;
+  priceObservations: number;
+  firstPurchasedAt: string | null;
+  lastPurchasedAt: string | null;
   retailers: string[];
   category: {
     id: string;
@@ -46,7 +50,8 @@ export type ProductPurchasePoint = {
   unit: string | null;
   amount: number;
   unitPrice: number | null;
-  effectivePrice: number;
+  priceBasis: PriceBasis | null;
+  priceStatus: "observed" | "adjustment" | "unvalidated" | "unknown-unit";
   category_id: string;
   category_name: string;
   category_color: string;
@@ -54,8 +59,8 @@ export type ProductPurchasePoint = {
 
 export type RetailerPriceComparison = {
   retailer: string;
+  priceBasis: PriceBasis;
   purchaseCount: number;
-  totalSpend: number;
   averagePrice: number;
   minPrice: number;
   maxPrice: number;
@@ -109,6 +114,41 @@ export function deriveUnitPrice(
   const qty = parseProductQuantity(quantity);
   if (qty === null) return null;
   return Math.round(amount / qty);
+}
+
+type PriceBasis = "item" | "kg" | "l";
+
+const unitBases: Readonly<Record<string, readonly [PriceBasis, number]>> = {
+  tk: ["item", 1],
+  pc: ["item", 1],
+  pcs: ["item", 1],
+  ea: ["item", 1],
+  kg: ["kg", 1],
+  g: ["kg", 0.001],
+  l: ["l", 1],
+  ml: ["l", 0.001],
+};
+
+function priceObservation(
+  row: ProductPurchaseRow,
+): Pick<ProductPurchasePoint, "priceStatus" | "priceBasis" | "unitPrice"> {
+  const unit = row.unit?.trim().toLowerCase().replace(/\.$/, "") || "";
+  const basis = Object.hasOwn(unitBases, unit) ? unitBases[unit] : null;
+  const quantity = parseProductQuantity(row.quantity);
+  const isPurchase = row.amount > 0 && !row.refundReceipt;
+  const price =
+    isPurchase && basis && quantity !== null
+      ? Math.round(row.amount / (quantity * basis[1]))
+      : null;
+  if (row.priceValidated !== false && basis && Number.isSafeInteger(price)) {
+    return { priceStatus: "observed", priceBasis: basis[0], unitPrice: price };
+  }
+  const priceStatus: ProductPurchasePoint["priceStatus"] = !isPurchase
+    ? "adjustment"
+    : row.priceValidated === false
+      ? "unvalidated"
+      : "unknown-unit";
+  return { priceStatus, priceBasis: null, unitPrice: null };
 }
 
 function isMixedCase(value: string): boolean {
@@ -172,13 +212,30 @@ function computePriceChangePct(
   );
 }
 
+function priceStats(prices: number[]) {
+  let total = 0;
+  let minPrice = prices[0];
+  let maxPrice = prices[0];
+  for (const price of prices) {
+    total += price;
+    minPrice = Math.min(minPrice, price);
+    maxPrice = Math.max(maxPrice, price);
+  }
+  return {
+    averagePrice: Math.round(total / prices.length),
+    minPrice,
+    maxPrice,
+    earliestPrice: prices[0],
+    latestPrice: prices[prices.length - 1],
+  };
+}
+
 function summarizeGroup(
   key: string,
   groupRows: ProductPurchaseRow[],
 ): { summary: ProductSummary; points: ProductPurchasePoint[] } {
   const sorted = [...groupRows].sort(compareChronological);
   const points: ProductPurchasePoint[] = sorted.map((row) => {
-    const unitPrice = deriveUnitPrice(row.amount, row.quantity);
     return {
       receipt_id: row.receipt_id,
       purchased_at: row.purchased_at,
@@ -188,8 +245,7 @@ function summarizeGroup(
       quantity: row.quantity,
       unit: row.unit,
       amount: row.amount,
-      unitPrice,
-      effectivePrice: unitPrice ?? row.amount,
+      ...priceObservation(row),
       category_id: row.category_id,
       category_name: row.category_name,
       category_color: row.category_color,
@@ -197,9 +253,6 @@ function summarizeGroup(
   });
 
   let totalSpend = 0;
-  let priceSum = 0;
-  let minPrice = points[0].effectivePrice;
-  let maxPrice = points[0].effectivePrice;
   const retailerSet = new Set<string>();
   const categories = new Map<
     string,
@@ -208,9 +261,6 @@ function summarizeGroup(
 
   for (const point of points) {
     totalSpend += point.amount;
-    priceSum += point.effectivePrice;
-    if (point.effectivePrice < minPrice) minPrice = point.effectivePrice;
-    if (point.effectivePrice > maxPrice) maxPrice = point.effectivePrice;
     retailerSet.add(point.retailer);
     const cat = categories.get(point.category_id) || {
       id: point.category_id,
@@ -229,26 +279,39 @@ function summarizeGroup(
       b.spend - a.spend || b.count - a.count || a.id.localeCompare(b.id),
   )[0];
 
-  const earliestPrice = points[0].effectivePrice;
-  const latestPrice = points[points.length - 1].effectivePrice;
+  const observations = points.flatMap((point) =>
+    point.unitPrice === null ? [] : [point.unitPrice],
+  );
+  const bases = new Set(
+    points.flatMap((point) => (point.priceBasis ? [point.priceBasis] : [])),
+  );
+  const priceBasis = bases.size === 1 ? [...bases][0] : null;
+  const stats = priceBasis ? priceStats(observations) : null;
+  const purchases = points.filter(
+    (point) => point.priceStatus !== "adjustment",
+  );
 
   const summary: ProductSummary = {
     key,
-    name: chooseDisplayName(sorted.map((row) => row.description)),
+    name: chooseDisplayName(sorted.map(productName)),
     totalSpend,
-    purchaseCount: points.length,
-    averagePrice: Math.round(priceSum / points.length),
-    minPrice,
-    maxPrice,
-    earliestPrice,
-    latestPrice,
-    priceChangePct: computePriceChangePct(
-      earliestPrice,
-      latestPrice,
-      points.length,
-    ),
-    firstPurchasedAt: points[0].purchased_at,
-    lastPurchasedAt: points[points.length - 1].purchased_at,
+    purchaseCount: purchases.length,
+    averagePrice: stats?.averagePrice ?? null,
+    minPrice: stats?.minPrice ?? null,
+    maxPrice: stats?.maxPrice ?? null,
+    earliestPrice: stats?.earliestPrice ?? null,
+    latestPrice: stats?.latestPrice ?? null,
+    priceBasis,
+    priceObservations: observations.length,
+    priceChangePct: stats
+      ? computePriceChangePct(
+          stats.earliestPrice,
+          stats.latestPrice,
+          observations.length,
+        )
+      : null,
+    firstPurchasedAt: purchases[0]?.purchased_at ?? null,
+    lastPurchasedAt: purchases.at(-1)?.purchased_at ?? null,
     retailers: [...retailerSet].sort((a, b) => a.localeCompare(b)),
     category: {
       id: dominantCategory.id,
@@ -258,6 +321,12 @@ function summarizeGroup(
   };
 
   return { summary, points };
+}
+
+function productName(row: ProductPurchaseRow) {
+  return row.amount < 0
+    ? row.description.replace(/^(?:allahindlus|soodustus) · /i, "")
+    : row.description;
 }
 
 export function aggregateProducts(
@@ -276,7 +345,7 @@ export function aggregateProducts(
   let totalSpend = 0;
 
   for (const row of rows) {
-    const key = normalizeProductName(row.description);
+    const key = normalizeProductName(productName(row));
     if (!key) continue;
     totalItems += 1;
     totalSpend += row.amount;
@@ -329,43 +398,41 @@ export function buildProductDetail(
   const normalizedTarget = normalizeProductName(productKey);
   if (!normalizedTarget) return null;
   const matched = rows.filter(
-    (row) => normalizeProductName(row.description) === normalizedTarget,
+    (row) => normalizeProductName(productName(row)) === normalizedTarget,
   );
   if (!matched.length) return null;
 
   const { summary, points } = summarizeGroup(normalizedTarget, matched);
 
-  const byRetailer = new Map<string, ProductPurchasePoint[]>();
-  for (const point of points) {
-    const list = byRetailer.get(point.retailer);
-    if (list) list.push(point);
-    else byRetailer.set(point.retailer, [point]);
+  const byBasis = new Map<PriceBasis, Map<string, number[]>>();
+  for (const { retailer, priceBasis, unitPrice } of points) {
+    if (priceBasis === null || unitPrice === null) continue;
+    const stores = byBasis.get(priceBasis) ?? new Map<string, number[]>();
+    const prices = stores.get(retailer) ?? [];
+    prices.push(unitPrice);
+    stores.set(retailer, prices);
+    byBasis.set(priceBasis, stores);
   }
 
-  const retailers: RetailerPriceComparison[] = [...byRetailer.entries()]
-    .map(([retailer, list]) => {
-      let spend = 0;
-      let priceSum = 0;
-      let minPrice = list[0].effectivePrice;
-      let maxPrice = list[0].effectivePrice;
-      for (const item of list) {
-        spend += item.amount;
-        priceSum += item.effectivePrice;
-        if (item.effectivePrice < minPrice) minPrice = item.effectivePrice;
-        if (item.effectivePrice > maxPrice) maxPrice = item.effectivePrice;
-      }
-      return {
-        retailer,
-        purchaseCount: list.length,
-        totalSpend: spend,
-        averagePrice: Math.round(priceSum / list.length),
-        minPrice,
-        maxPrice,
-        latestPrice: list[list.length - 1].effectivePrice,
-      };
-    })
+  const retailers: RetailerPriceComparison[] = [...byBasis.entries()]
+    .flatMap(([priceBasis, stores]) =>
+      [...stores.entries()].map(([retailer, prices]) => {
+        const { averagePrice, minPrice, maxPrice, latestPrice } =
+          priceStats(prices);
+        return {
+          retailer,
+          priceBasis,
+          purchaseCount: prices.length,
+          averagePrice,
+          minPrice,
+          maxPrice,
+          latestPrice,
+        };
+      }),
+    )
     .sort(
       (a, b) =>
+        a.priceBasis.localeCompare(b.priceBasis) ||
         a.averagePrice - b.averagePrice ||
         b.purchaseCount - a.purchaseCount ||
         a.retailer.localeCompare(b.retailer),
