@@ -410,7 +410,7 @@ test("filters survive detail navigation, CSV matches results, and mobile amounts
   page,
 }) => {
   const headers = { Origin: "http://127.0.0.1:4318" };
-  await page.request.post("/api/auth/login", { data: { password }, headers });
+  await signInOwner(page);
   const today = new Intl.DateTimeFormat("sv-SE", {
     timeZone: "Europe/Tallinn",
   }).format(new Date());
@@ -2049,7 +2049,7 @@ test("settings control the inclusive import start date and remove older records"
 test("merchant groups can be created, edited and undone in Settings", async ({
   page,
 }) => {
-  await page.context().addCookies(ownerCookies);
+  await signInOwner(page);
   const headers = { Origin: "http://127.0.0.1:4318" };
   for (const merchant of ["Alias Branch One", "Alias Branch Two"]) {
     const response = await page.request.post("/api/transactions", {
