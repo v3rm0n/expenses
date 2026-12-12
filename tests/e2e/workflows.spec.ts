@@ -2293,11 +2293,17 @@ test("a budget alert fits above phone transactions and opens its own category", 
   const currency = "CAD";
   const merchant = `Budget alert fixture ${randomUUID()}`;
   const transactions: string[] = [];
-  const savePlan = (plan: ReturnType<typeof emptyPlan>) =>
-    page.request.post("/api/spending-plan", {
+  const savePlan = async (plan: ReturnType<typeof emptyPlan>) => {
+    const { revisions } = await (
+      await page.request.get(
+        `/api/spending-plan?month=${month}&currency=${currency}`,
+      )
+    ).json();
+    return page.request.post("/api/spending-plan", {
       headers,
-      data: { month, currency, plan },
+      data: { month, currency, plan, revisions },
     });
+  };
 
   try {
     for (const [entryCurrency, entryDate] of [

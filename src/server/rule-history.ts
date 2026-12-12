@@ -2,8 +2,8 @@ import { matchingRule, normalize } from "../lib/classification";
 import { matchesSimilarTransaction } from "../lib/similar-transactions";
 import type { Rule } from "../lib/types";
 import { query, transaction, type DB } from "./db";
-import { lockImportWindow } from "./import-window";
-import { lockReceiptAllocations, reclassify } from "./ledger";
+import { acquireImportLock } from "./import-window";
+import { lockReceiptAllocations, reclassifyLocked } from "./ledger";
 import type { SimilarCategoryRule } from "./similar-transactions";
 
 export type RuleScope = Pick<Rule, "field" | "pattern">;
@@ -14,7 +14,7 @@ export function ruleTransaction<T>(
   apply: Parameters<typeof transaction<T>>[0],
 ) {
   return transaction(async (db) => {
-    await lockImportWindow(db, true);
+    await acquireImportLock(db, true);
     await lockReceiptAllocations(db);
     return apply(db);
   });
@@ -42,7 +42,7 @@ export async function applyRulesToHistory(
       [pattern],
       db,
     );
-    return reclassify(
+    return reclassifyLocked(
       db,
       candidates
         .filter(({ value }) => normalize(value).includes(pattern))
@@ -69,14 +69,14 @@ export async function applyRulesToHistory(
     if (!receiptIds.length) return 0;
   }
   const changedReceipts = await applyProductRules(db, receiptIds, pattern);
-  if (!scope) return reclassify(db);
+  if (!scope) return reclassifyLocked(db);
   if (!changedReceipts.length) return 0;
   const links = await query<{ transaction_id: string }>(
     "SELECT DISTINCT transaction_id FROM receipt_payments WHERE receipt_id=ANY($1::uuid[])",
     [changedReceipts],
     db,
   );
-  return reclassify(
+  return reclassifyLocked(
     db,
     links.map(({ transaction_id }) => transaction_id),
   );
@@ -175,7 +175,7 @@ export async function applySimilarRuleDeletion(
     [rule.merchant, rule.kind, rule.currency],
     db,
   );
-  return reclassify(
+  return reclassifyLocked(
     db,
     candidates
       .filter((entry) =>

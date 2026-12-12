@@ -554,6 +554,11 @@ export async function reclassify(
 ): Promise<number> {
   if (db === pool) return transaction((tx) => reclassify(tx, ids));
   await lockReceiptAllocations(db);
+  return reclassifyLocked(db, ids);
+}
+
+// Rule transactions hold the allocation lock before touching any receipt rows.
+export async function reclassifyLocked(db: DB, ids?: string[]) {
   if (ids?.length === 0) return 0;
   const entries = await query<{ id: string }>(
     `SELECT id FROM transactions WHERE NOT manual

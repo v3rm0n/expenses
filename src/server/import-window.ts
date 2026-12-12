@@ -21,13 +21,17 @@ export async function importStartDate(db: DB = pool) {
 
 // Imports hold a shared transaction lock, so changing the date and pruning
 // records cannot race an import that read the previous setting.
-export async function lockImportWindow(db: DB, exclusive = false) {
+export async function acquireImportLock(db: DB, exclusive = false) {
   await db.query(
     exclusive
       ? "SELECT pg_advisory_xact_lock($1)"
       : "SELECT pg_advisory_xact_lock_shared($1)",
     [windowLock],
   );
+}
+
+export async function lockImportWindow(db: DB, exclusive = false) {
+  await acquireImportLock(db, exclusive);
   return importStartDate(db);
 }
 

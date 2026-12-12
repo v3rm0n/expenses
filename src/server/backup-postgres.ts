@@ -36,6 +36,8 @@ export function postgresTools(databaseUrl: string, required: Tool[]) {
     url.searchParams.get("password") ?? decodeURIComponent(url.password);
   url.password = "";
   url.searchParams.delete("password");
+  // URLSearchParams encodes spaces as '+', which libpq reads literally.
+  url.search = url.search.replaceAll("+", "%20");
   const env = { ...process.env, PGPASSWORD: password, PGCONNECT_TIMEOUT: "10" };
 
   if (fallback) {

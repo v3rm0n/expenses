@@ -135,13 +135,20 @@ try {
       assert.equal(await backupAlert(), undefined);
 
       await saveBackupSchedule({ frequency: "daily", retentionCount: 2 });
+      // Re-enabling the schedule must respect the automatic retry backoff.
       assert.equal(
-        (
-          await runScheduledBackup({
-            backupDir: path.join(temporary, "scheduled-backups"),
-          })
-        ).lastStatus,
+        (await runScheduledBackup({ backupDir: unusableDirectory })).lastStatus,
+        "error",
+      );
+      await query(`UPDATE settings SET value=value || '{"lastAutomaticFailureAt":"2000-01-01T00:00:00Z"}'
+        WHERE key='backup:schedule'`);
+      const recovered = await runScheduledBackup({
+        backupDir: path.join(temporary, "scheduled-backups"),
+      });
+      assert.equal(
+        recovered.lastStatus,
         "ok",
+        recovered.lastError ?? undefined,
       );
       await health(200, "ok", "ok");
       assert.equal(await backupAlert(), undefined);
@@ -940,13 +947,25 @@ try {
         const report = await financialOverview("2026-04", currency, after);
         assert.equal(report.today, "2026-04-07");
         assert.equal(report.pending.spending, 50);
+        // Outstanding holds can span months, but April bills only match April payments.
+        assert.deepEqual(
+          await monthBillMatchTransactions("2026-04", currency, report.today),
+          [],
+        );
+        await query(
+          `INSERT INTO transactions(account_id,source_key,amount,kind,status,booked_at,value_at,merchant,currency,created_at)
+         VALUES ($1,'previous-month',-10,'expense','PDNG',NULL,NULL,'Outside',$2,'2026-04-01T03:59:00Z'),
+                ($1,'start-of-month',-20,'expense','PDNG',NULL,NULL,'Inside',$2,'2026-04-01T04:00:00Z'),
+                ($1,'explicit-date',-30,'expense','PDNG',NULL,'2026-04-01','Calendar',$2,'2026-04-01T03:59:00Z')`,
+          [account.id, currency],
+        );
         assert.deepEqual(
           (await monthBillMatchTransactions("2026-04", currency, report.today))
             .map(({ merchant, date }) => [merchant, date])
             .sort(),
           [
-            ["Calendar", "2026-03-08"],
-            ["Inside", "2026-03-08"],
+            ["Calendar", "2026-04-01"],
+            ["Inside", "2026-04-01"],
           ],
         );
       } finally {
@@ -5562,8 +5581,12 @@ KUUPÄEV: 02.10.2026`;
         };
         const planningPeriod = { month: "2028-01", currency: "NZD" };
         const plan = { ...emptyPlan(), bills: [annualBill] };
+        const beforeSave = await successful(
+          "get_spending_plan",
+          planningPeriod,
+        );
         await successful("save_spending_plan", {
-          body: { ...planningPeriod, plan },
+          body: { ...planningPeriod, plan, revisions: beforeSave.revisions },
         });
         const planRead = await successful("get_spending_plan", planningPeriod);
         assert.deepEqual(planRead.plan, plan);
@@ -5581,6 +5604,7 @@ KUUPÄEV: 02.10.2026`;
             await call("save_spending_plan", {
               body: {
                 ...planningPeriod,
+                revisions: planRead.revisions,
                 plan: { ...plan, bills: [invalidBill] },
               },
             })
@@ -6140,7 +6164,7 @@ KUUPÄEV: 02.10.2026`;
         const { receiptReviewRequired, saveReceiptReviewRequired } =
           await import("../src/server/transaction-review");
         const previousReview = await receiptReviewRequired();
-        const [account] = await query(
+        const [exportAccount] = await query(
           `INSERT INTO accounts(identification_hash,name,currency) VALUES('export-fixture','Export fixture','NOK') RETURNING id`,
         );
         try {
@@ -6150,7 +6174,7 @@ KUUPÄEV: 02.10.2026`;
                   ($1,'export-uncategorized',-600,'expense','BOOK','2026-05-31','Needs category','NOK'),
                   ($1,'export-outside',-200,'expense','BOOK','2026-06-01','Outside range','NOK')
             RETURNING id,source_key`,
-            [account.id],
+            [exportAccount.id],
           );
           const split = records.find(
             (row) => row.source_key === "export-split",
@@ -6161,7 +6185,7 @@ KUUPÄEV: 02.10.2026`;
           );
           await saveReceiptReviewRequired(false);
           const range = {
-            account: account.id,
+            account: exportAccount.id,
             currency: "NOK",
             from: "2026-05-01",
             to: "2026-05-31",
@@ -6203,9 +6227,9 @@ KUUPÄEV: 02.10.2026`;
             "DELETE FROM receipts WHERE file_hash LIKE 'export-test-%'",
           );
           await query("DELETE FROM transactions WHERE account_id=$1", [
-            account.id,
+            exportAccount.id,
           ]);
-          await query("DELETE FROM accounts WHERE id=$1", [account.id]);
+          await query("DELETE FROM accounts WHERE id=$1", [exportAccount.id]);
         }
       } finally {
         if (ownerSeeded) await query("DELETE FROM owner WHERE id=1");

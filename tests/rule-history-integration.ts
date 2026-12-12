@@ -48,8 +48,8 @@ async function measureQueries<T>(run: () => Promise<T>) {
           sql ===
           "SELECT * FROM rules WHERE enabled ORDER BY priority,created_at",
       ).length,
-      paymentLocks: calls.filter(
-        (sql) => sql === "SELECT * FROM transactions WHERE id=$1 FOR UPDATE",
+      paymentLocks: calls.filter((sql) =>
+        sql.includes("WHERE t.id=$1 FOR UPDATE OF t"),
       ).length,
       productCandidates: calls.filter((sql) =>
         sql.startsWith("SELECT receipt_id,description FROM receipt_items"),
