@@ -1899,17 +1899,16 @@ export function ReceiptDetailView({
     [busy, setBusy] = useState(false),
     [candidate, setCandidate] = useState(""),
     [linkAmount, setLinkAmount] = useState("");
-  const shortcutRef = useReviewShortcuts(busy);
+  const shortcutRef = useReviewShortcuts();
   const receiptReview =
     returnTo.startsWith("/review") &&
     new URLSearchParams(returnTo.split("?")[1]).get("tab") === "imports";
-  const reviewQueue = useData<{ receipts: Receipt[] }>(
-    receiptReview ? "review" : null,
+  const reviewQueue = useData<{ nextReceiptId: string | null }>(
+    receiptReview ? `review/receipts/next?after=${id}` : null,
     ctx.revision,
   );
-  const currentReceiptIndex =
-    reviewQueue.data?.receipts.findIndex((receipt) => receipt.id === id) ?? -1;
-  const nextReceipt = reviewQueue.data?.receipts[currentReceiptIndex + 1];
+  const reviewReady = reviewQueue.current && !reviewQueue.error;
+  const nextReceiptId = reviewQueue.data?.nextReceiptId;
   const selectedHint = useRef(false);
   useEffect(() => {
     if (!data || selectedHint.current) return;
@@ -2056,21 +2055,22 @@ export function ReceiptDetailView({
             className="button secondary"
             data-shortcut="n"
             aria-keyshortcuts="N"
-            disabled={
-              busy ||
-              editing ||
-              reviewQueue.loading ||
-              Boolean(reviewQueue.error)
-            }
+            disabled={busy || editing || !reviewReady}
             onClick={() =>
               ctx.navigate(
-                nextReceipt
-                  ? `/receipts/${nextReceipt.id}?returnTo=${encodeURIComponent(returnTo)}`
+                nextReceiptId
+                  ? `/receipts/${nextReceiptId}?returnTo=${encodeURIComponent(returnTo)}`
                   : returnTo,
               )
             }
           >
-            {nextReceipt ? "Next receipt" : "Finish receipt review"}
+            {reviewQueue.error
+              ? "Receipt queue unavailable"
+              : !reviewReady
+                ? "Updating receipt queue…"
+                : nextReceiptId
+                  ? "Next receipt"
+                  : "Finish receipt review"}
             <ChevronRight size={16} />
           </button>
           <small className="form-help">
@@ -2580,66 +2580,190 @@ export function ReceiptDetailView({
   );
 }
 export function ImportReviewView({ context: ctx }: { context: AppContext }) {
-  const { data, error, loading } = useData<{
-    transactions: Entry[];
-    receipts: Receipt[];
-    emails: Array<{
+  const params = useSearchParams();
+  const receipts = useData<Receipt[]>("review/receipts", ctx.revision, 10000);
+  const resolved = params.get("emailStatus") === "resolved";
+  const emailParams = new URLSearchParams({
+    status: resolved ? "resolved" : "unresolved",
+    page: params.get("emailPage") || "1",
+  });
+  const emails = useData<{
+    rows: Array<{
       id: string;
       subject: string | null;
-      error: string;
+      error: string | null;
       sender: string | null;
+      retry_requested: boolean;
     }>;
-  }>("review", ctx.revision, 10000);
-  if (!data)
-    return (
-      <>
-        <ErrorMessage message={error} />
-        {loading && <Loading />}
-      </>
-    );
+    count: number;
+    page: number;
+    limit: number;
+  }>(`review/emails?${emailParams}`, ctx.revision, 10000);
+  const [busy, setBusy] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const perform = async (
+    id: string,
+    action: "retry" | "resolve" | "reopen",
+  ) => {
+    setBusy(true);
+    setActionError(null);
+    try {
+      await api(`emails/${id}/${action}`, {});
+      ctx.notify(
+        {
+          retry: "Email queued for retry.",
+          resolve: "Email resolved.",
+          reopen: "Email reopened.",
+        }[action],
+      );
+    } catch (e) {
+      setActionError((e as Error).message);
+    } finally {
+      ctx.refresh();
+      setBusy(false);
+    }
+  };
+  const emailPage = emails.data;
+  const canAct = emails.current && !busy;
   return (
     <div className="view-stack">
-      <ErrorMessage message={error} />
-      {!data.receipts.length && !data.emails.length && (
-        <section className="panel">
-          <Empty
-            title="Nothing to review"
-            text="Unlinked receipts and failed email imports appear here."
-          />
-        </section>
-      )}
-      {data.receipts.length > 0 && (
+      <ErrorMessage message={receipts.error} />
+      {receipts.data === undefined && receipts.loading && <Loading />}
+      {Boolean(receipts.data?.length) && (
         <section className="panel">
           <SectionTitle
             title="Receipts to review or link"
             description="Validate amounts and connect each receipt to its payment."
           />
           <ReceiptTable
-            receipts={data.receipts}
+            receipts={receipts.data!}
             context={ctx}
-            returnTo="/review?tab=imports"
+            returnTo={`/review?${params}`}
           />
         </section>
       )}
-      {data.emails.length > 0 && (
-        <section className="panel">
-          <SectionTitle title="Email imports to review" />
-          {data.emails.map((email) => (
-            <div key={email.id} className="email-review">
-              <div>
-                <strong>{email.subject || "Receipt email"}</strong>
-                <p>{email.error}</p>
-              </div>
-              <a
-                className="button secondary"
-                href={`/api/emails/${email.id}/file`}
+      <section className="panel">
+        <SectionTitle
+          title="Email imports"
+          action={
+            <div
+              className="button-row"
+              role="group"
+              aria-label="Email review status"
+            >
+              <button
+                className={`button ${resolved ? "secondary" : "primary"}`}
+                aria-pressed={!resolved}
+                onClick={() =>
+                  updateQuery({ emailStatus: null, emailPage: null })
+                }
               >
-                Download email
-              </a>
+                Needs review
+              </button>
+              <button
+                className={`button ${resolved ? "primary" : "secondary"}`}
+                aria-pressed={resolved}
+                onClick={() =>
+                  updateQuery({ emailStatus: "resolved", emailPage: null })
+                }
+              >
+                Resolved
+              </button>
             </div>
-          ))}
-        </section>
-      )}
+          }
+        />
+        <ErrorMessage message={actionError || emails.error} />
+        {emailPage ? (
+          <>
+            {!emailPage.count && (
+              <Empty
+                title={
+                  resolved
+                    ? "No resolved email imports"
+                    : "No email imports to review"
+                }
+                text={
+                  resolved
+                    ? "Resolved emails can be reopened here."
+                    : "Failed or unreadable email imports appear here."
+                }
+              />
+            )}
+            {emailPage.rows.map((email) => (
+              <div key={email.id} className="email-review">
+                <div>
+                  <strong>{email.subject || "Receipt email"}</strong>
+                  <small className="muted">{email.sender}</small>
+                  <p>{email.error}</p>
+                </div>
+                <div className="button-row">
+                  <a
+                    className="button secondary"
+                    href={`/api/emails/${email.id}/file`}
+                  >
+                    Download email
+                  </a>
+                  {!resolved && (
+                    <button
+                      className="button secondary"
+                      disabled={!canAct || email.retry_requested}
+                      onClick={() => void perform(email.id, "retry")}
+                    >
+                      {email.retry_requested ? "Retry queued" : "Retry"}
+                    </button>
+                  )}
+                  <button
+                    className="button secondary"
+                    disabled={!canAct}
+                    onClick={() =>
+                      void perform(email.id, resolved ? "reopen" : "resolve")
+                    }
+                  >
+                    {resolved ? "Reopen" : "Resolve"}
+                  </button>
+                </div>
+              </div>
+            ))}
+            {emailPage.count > 0 && (
+              <div className="pagination">
+                <span aria-live="polite">
+                  {(emailPage.page - 1) * emailPage.limit + 1}–
+                  {Math.min(emailPage.page * emailPage.limit, emailPage.count)}{" "}
+                  of {emailPage.count} emails
+                </span>
+                <div>
+                  <button
+                    className="icon-button"
+                    aria-label="Previous email page"
+                    disabled={!canAct || emailPage.page === 1}
+                    onClick={() =>
+                      updateQuery({ emailPage: String(emailPage.page - 1) })
+                    }
+                  >
+                    <ChevronLeft size={18} />
+                  </button>
+                  <span>Page {emailPage.page}</span>
+                  <button
+                    className="icon-button"
+                    aria-label="Next email page"
+                    disabled={
+                      !canAct ||
+                      emailPage.page * emailPage.limit >= emailPage.count
+                    }
+                    onClick={() =>
+                      updateQuery({ emailPage: String(emailPage.page + 1) })
+                    }
+                  >
+                    <ChevronRight size={18} />
+                  </button>
+                </div>
+              </div>
+            )}
+          </>
+        ) : emails.loading ? (
+          <Loading />
+        ) : null}
+      </section>
     </div>
   );
 }

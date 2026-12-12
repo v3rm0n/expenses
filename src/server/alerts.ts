@@ -284,7 +284,7 @@ export async function getActiveAlerts(): Promise<OperationalAlert[]> {
       "SELECT updated_at::text AS updated_at FROM settings WHERE key='worker_heartbeat'",
     ),
     query<{ count: number }>(
-      "SELECT count(*)::int AS count FROM inbound_emails WHERE status='error'",
+      "SELECT count(*)::int AS count FROM inbound_emails WHERE status='error' AND resolved_at IS NULL",
     ),
     lidlStatus(),
     currentMonthBudgetUsage(),

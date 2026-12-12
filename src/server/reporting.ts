@@ -422,6 +422,17 @@ export async function receiptList(review = false) {
     values,
   );
 }
+export async function nextReviewReceiptId(id: string) {
+  const { where } = receiptFilters(new URLSearchParams({ review: "true" }));
+  // The current receipt still defines the position when it no longer needs review.
+  const [next] = await query<{ id: string }>(
+    `SELECT r.id FROM receipts r WHERE ${where}
+     AND (r.created_at,r.id)<(SELECT created_at,id FROM receipts WHERE id=$1)
+     ORDER BY r.created_at DESC,r.id DESC LIMIT 1`,
+    [id],
+  );
+  return next?.id ?? null;
+}
 export async function receiptPage(params: URLSearchParams) {
   const { where, values } = receiptFilters(params);
   const limit = 50;
@@ -537,7 +548,7 @@ export async function applicationState() {
   const [review] = await query(`SELECT
     (SELECT count(*)::int FROM transactions t WHERE ${reviewSql}) AS transactions,
     (SELECT count(*)::int FROM receipts r WHERE status IN ('review','ready') OR status='matched' AND coalesce((SELECT sum(p.amount) FROM receipt_payments p WHERE p.receipt_id=r.id),0)<abs(r.total)) AS receipts,
-    (SELECT count(*)::int FROM inbound_emails WHERE status IN ('review','error')) AS emails`);
+    (SELECT count(*)::int FROM inbound_emails WHERE status IN ('review','error') AND resolved_at IS NULL) AS emails`);
   const alerts = await getActiveAlerts();
   return {
     owner: owner.name,

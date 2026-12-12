@@ -46,12 +46,18 @@ const {
   syncBank,
   completeBankAuthorization,
 } = await import("../src/server/banking");
-const { storeReceipt, processReceipt, extractDocument } =
+const { storeReceipt, processReceipt, extractDocument, storageFile } =
   await import("../src/server/receipts");
 const { overview, spendingAnalysis, receiptDetail, receiptPage, receiptList } =
   await import("../src/server/reporting");
-const { receiveEmail, processEmail, readEmailMessage } =
-  await import("../src/server/email");
+const {
+  emailReviewPage,
+  processEmail,
+  readEmailMessage,
+  receiveEmail,
+  retryEmail,
+  setEmailResolved,
+} = await import("../src/server/email");
 const { applyAllocations, autoMatchReceipt, linkReceipt, reclassify } =
   await import("../src/server/ledger");
 const { getQueue } = await import("../src/server/queue");
@@ -1960,6 +1966,146 @@ try {
       "complete",
     );
   });
+  await check(
+    "email review paginates, resolves, reopens and retries without duplicating a manual upload",
+    async () => {
+      const { applicationState } = await import("../src/server/reporting");
+      const { getActiveAlerts } = await import("../src/server/alerts");
+      await query(
+        "INSERT INTO owner(id,name,password_hash) VALUES(1,'Email review test','unused')",
+      );
+      const [nonReceipt, attachment] = await Promise.all([
+        receiveEmail(
+          Buffer.from(
+            "From: sender@example.test\r\nSubject: Just checking in\r\n\r\nHello!",
+          ),
+        ),
+        receiveEmail(
+          Buffer.from(
+            [
+              "From: sender@example.test",
+              "Subject: Attachment for review",
+              'Content-Type: multipart/mixed; boundary="fixture"',
+              "",
+              "--fixture",
+              'Content-Type: text/plain; name="manual-review.txt"',
+              'Content-Disposition: attachment; filename="manual-review.txt"',
+              "Content-Transfer-Encoding: base64",
+              "",
+              Buffer.from(receiptText("Rimi", "manual-email-review")).toString(
+                "base64",
+              ),
+              "--fixture--",
+              "",
+            ].join("\r\n"),
+          ),
+        ),
+      ]);
+      try {
+        await processEmail(nonReceipt.id);
+        const { storage_path } = (
+          await query("SELECT storage_path FROM inbound_emails WHERE id=$1", [
+            attachment.id,
+          ])
+        )[0];
+        const original = await readFile(storageFile(storage_path));
+        await rm(storageFile(storage_path));
+        await assert.rejects(
+          processEmail(attachment.id),
+          /could not be processed/,
+        );
+        const alertId = "sync:emails:error";
+        const hasAlert = async () =>
+          (await getActiveAlerts()).some((alert) => alert.id === alertId);
+        assert.equal(await hasAlert(), true);
+        assert.equal((await applicationState()).review.emails, 2);
+        await writeFile(storageFile(storage_path), original);
+
+        const manual = await storeReceipt(
+          Buffer.from(receiptText("Rimi", "manual-email-review")),
+          "manual-review.txt",
+        );
+        await setEmailResolved(attachment.id, true);
+        await processEmail(attachment.id); // A pending background retry respects the acknowledgement.
+        assert.equal(await hasAlert(), false);
+        assert.equal((await applicationState()).review.emails, 1);
+        const resolved = await emailReviewPage(
+          new URLSearchParams({ status: "resolved" }),
+        );
+        assert.equal(resolved.rows[0].id, attachment.id);
+        assert.equal(
+          (await readEmailMessage(attachment.id)).subject,
+          "Attachment for review",
+        );
+        await setEmailResolved(attachment.id, false);
+        assert.equal(await hasAlert(), true);
+
+        await query(`INSERT INTO inbound_emails(source_key,storage_path,status,received_at)
+        SELECT 'email-review-fixture-' || i,'unused','review',now()+interval '1 minute'
+        FROM generate_series(1,50) i`);
+        const first = await emailReviewPage(new URLSearchParams());
+        const second = await emailReviewPage(
+          new URLSearchParams({ page: "2" }),
+        );
+        assert.equal(first.count, 52);
+        assert.equal(first.rows.length, 50);
+        assert.deepEqual(
+          new Set(second.rows.map((row) => row.id)),
+          new Set([nonReceipt.id, attachment.id]),
+        );
+        assert.equal(
+          new Set([...first.rows, ...second.rows].map((row) => row.id)).size,
+          52,
+        );
+
+        await retryEmail(nonReceipt.id);
+        await processEmail(nonReceipt.id);
+        assert.equal(
+          (await emailReviewPage(new URLSearchParams({ page: "2" }))).rows.find(
+            (row) => row.id === nonReceipt.id,
+          )?.status,
+          "review",
+        );
+        await setEmailResolved(nonReceipt.id, true);
+        await retryEmail(attachment.id);
+        await processEmail(attachment.id);
+        await processEmail(attachment.id);
+        assert.deepEqual(
+          (
+            await query(
+              "SELECT status,receipt_ids,retry_requested FROM inbound_emails WHERE id=$1",
+              [attachment.id],
+            )
+          )[0],
+          {
+            status: "complete",
+            receipt_ids: [manual.id],
+            retry_requested: false,
+          },
+        );
+        assert.equal(
+          (
+            await query(
+              "SELECT count(*)::int AS count FROM receipts WHERE file_hash=$1",
+              [digest(receiptText("Rimi", "manual-email-review"))],
+            )
+          )[0].count,
+          1,
+        );
+        assert.equal(await hasAlert(), false);
+        const last = await emailReviewPage(new URLSearchParams({ page: "2" }));
+        assert.equal(last.page, 1);
+        assert.equal(last.count, 50);
+        assert.equal((await applicationState()).review.emails, 50);
+      } finally {
+        await query(
+          "DELETE FROM inbound_emails WHERE id=ANY($1::uuid[]) OR source_key LIKE 'email-review-fixture-%'",
+          [[nonReceipt.id, attachment.id]],
+        );
+        await query("DELETE FROM owner WHERE id=1");
+      }
+    },
+  );
   await check(
     "Rimi review receipts reprocess, match once and preserve product corrections without changing spending",
     async () => {

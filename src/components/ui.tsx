@@ -54,7 +54,11 @@ export async function api<T = unknown>(
   return data as T;
 }
 export function useData<T>(path: string | null, revision = 0, poll = 0) {
-  const [data, setData] = useState<T>(),
+  const [result, setResult] = useState<{
+      data: T;
+      path: string;
+      revision: number;
+    }>(),
     [error, setError] = useState<string | null>(null),
     [loading, setLoading] = useState(true);
   const previous = useRef(path);
@@ -65,7 +69,7 @@ export function useData<T>(path: string | null, revision = 0, poll = 0) {
     }
     let cancelled = false;
     if (previous.current !== path) {
-      setData(undefined);
+      setResult(undefined);
       previous.current = path;
     }
     const load = async () => {
@@ -73,7 +77,7 @@ export function useData<T>(path: string | null, revision = 0, poll = 0) {
       try {
         const value = await api<T>(path);
         if (!cancelled) {
-          setData(value);
+          setResult({ data: value, path, revision });
           setError(null);
         }
       } catch (e) {
@@ -92,7 +96,12 @@ export function useData<T>(path: string | null, revision = 0, poll = 0) {
       if (timer) clearInterval(timer);
     };
   }, [path, revision, poll]);
-  return { data, error, loading };
+  return {
+    data: result?.data,
+    current: result?.path === path && result.revision === revision,
+    error,
+    loading,
+  };
 }
 export function Loading() {
   return (

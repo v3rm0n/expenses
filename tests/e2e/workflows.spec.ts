@@ -2688,14 +2688,65 @@ test("advanced bookkeeping creates accounts, posts and edits split journals, and
   expect(errors).toEqual([]);
 });
 
-test("receipt review hotkeys preserve edits and advance to the next receipt", async ({
+test("email review resolves non-receipts, keeps originals and supports reopening", async ({
+  page,
+}) => {
+  await signInOwner(page);
+  const subject = `Synthetic non-receipt ${randomUUID()}`;
+  const raw = `From: fixture@example.test\r\nSubject: ${subject}\r\n\r\nNothing to import.\r\n`;
+  const response = await page.request.post("/api/inbound/email", {
+    headers: { Authorization: "Bearer expenses-test-email-token-only" },
+    data: raw,
+  });
+  expect(response.status()).toBe(202);
+  const { id } = await response.json();
+  await expect
+    .poll(
+      async () => {
+        const { rows } = await (
+          await page.request.get("/api/review/emails")
+        ).json();
+        return rows.some((row: { id: string }) => row.id === id);
+      },
+      { timeout: 30000 },
+    )
+    .toBe(true);
+  await page.goto("/review?tab=imports");
+  const email = page.locator(".email-review").filter({ hasText: subject });
+  await expect(
+    email.getByText("No receipt attachment", { exact: false }),
+  ).toBeVisible();
+  await email.getByRole("button", { name: "Retry", exact: true }).click();
+  await expect(
+    page.getByText("Email queued for retry.", { exact: true }),
+  ).toBeVisible();
+  await expect(
+    email.getByRole("button", { name: "Retry", exact: true }),
+  ).toBeEnabled({ timeout: 20000 });
+  await email.getByRole("button", { name: "Resolve", exact: true }).click();
+  await expect(email).toHaveCount(0);
+  await page.getByRole("button", { name: "Resolved", exact: true }).click();
+  const original = email.getByRole("link", { name: "Download email" });
+  await expect(original).toHaveAttribute("href", `/api/emails/${id}/file`);
+  expect(await (await page.request.get(`/api/emails/${id}/file`)).text()).toBe(
+    raw,
+  );
+  await email.getByRole("button", { name: "Reopen", exact: true }).click();
+  await expect(email).toHaveCount(0);
+  await page.getByRole("button", { name: "Needs review", exact: true }).click();
+  await expect(
+    email.getByRole("button", { name: "Resolve", exact: true }),
+  ).toBeEnabled();
+});
+
+test("receipt review hotkeys wait for refresh and advance past a resolved receipt", async ({
   page,
 }) => {
   await signInOwner(page);
   const prefix = randomUUID().slice(0, 8);
   await page.goto("/receipts");
   await page.getByLabel("Receipt files").setInputFiles(
-    [1, 2].map((index) => ({
+    [1, 2, 3].map((index) => ({
       name: `hotkeys-${prefix}-${index}.txt`,
       mimeType: "text/plain",
       buffer: Buffer.from(
@@ -2706,7 +2757,7 @@ test("receipt review hotkeys preserve edits and advance to the next receipt", as
   await page
     .getByRole("button", { name: "Import receipts", exact: true })
     .click();
-  for (const index of [1, 2]) {
+  for (const index of [1, 2, 3]) {
     await expect(
       page
         .getByRole("row")
@@ -2714,58 +2765,90 @@ test("receipt review hotkeys preserve edits and advance to the next receipt", as
         .getByText("Ready to link", { exact: true }),
     ).toBeVisible({ timeout: 30000 });
   }
-  const response = await (await page.request.get("/api/review")).json();
-  const receipts = response.receipts.filter((receipt: { filename: string }) =>
+  const receipts: Array<{ id: string; filename: string }> = (
+    await (await page.request.get("/api/review/receipts")).json()
+  ).filter((receipt: { filename: string }) =>
     receipt.filename.startsWith(`hotkeys-${prefix}`),
   );
-  expect(receipts).toHaveLength(2);
-  // Limit this review pass to the two test receipts while keeping real detail
-  // fetches and writes, independent of earlier workflows' pending receipts.
-  await page.route("**/api/review", (route) =>
-    route.fulfill({ json: { ...response, receipts } }),
-  );
+  expect(receipts).toHaveLength(3);
+  const [first, middle, last] = receipts;
+  let delayRefresh = false;
+  let releaseRefresh!: () => void;
+  const refreshGate = new Promise<void>((resolve) => {
+    releaseRefresh = resolve;
+  });
+  await page.route("**/api/review/receipts/next?after=*", async (route) => {
+    const after = new URL(route.request().url()).searchParams.get("after");
+    if (after === middle.id && delayRefresh) await refreshGate;
+    const response = await route.fetch();
+    const result = await response.json();
+    // End the test pass at its last fixture when earlier tests left older receipts.
+    if (
+      after === last.id &&
+      !receipts.some((receipt) => receipt.id === result.nextReceiptId)
+    ) {
+      result.nextReceiptId = null;
+    }
+    await route.fulfill({ response, json: result });
+  });
   await page.goto("/review?tab=imports");
-  await page
-    .getByRole("row")
-    .filter({ hasText: receipts[0].filename })
-    .getByRole("button")
-    .click();
-  await expect(
-    page.getByRole("button", { name: "Next receipt", exact: true }),
-  ).toBeEnabled();
+  const firstRow = page.getByRole("row").filter({ hasText: first.filename });
+  await firstRow.getByRole("button").click();
+  const next = page.getByRole("button", { name: "Next receipt", exact: true });
+  await next.click();
+  await expect(page).toHaveURL(new RegExp(middle.id));
+  await expect(next).toBeEnabled();
   await page.locator("h1").click();
-  await page.keyboard.press("l");
-  await expect(page).toHaveURL(new RegExp(receipts[0].id));
   await page.keyboard.press("e");
-  await expect(
-    page.getByRole("button", { name: "Next receipt", exact: true }),
-  ).toBeDisabled();
-  await page.getByLabel("Merchant", { exact: true }).fill("Edited merchant");
+  await expect(next).toBeDisabled();
+  const merchant = page.getByLabel("Merchant", { exact: true });
+  await merchant.fill("Edited merchant");
   await page.keyboard.press("n");
-  await expect(page.getByLabel("Merchant", { exact: true })).toHaveValue(
-    "Edited merchantn",
-  );
+  await expect(merchant).toHaveValue("Edited merchantn");
+  await merchant.fill("Edited merchant");
   await page.locator("h1").click();
   await page.keyboard.press("n");
-  await expect(page).toHaveURL(new RegExp(receipts[0].id));
+  await expect(page).toHaveURL(new RegExp(middle.id));
+
+  delayRefresh = true;
   await page.keyboard.press("Meta+Enter");
   await expect(
     page.getByRole("button", { name: "Edit receipt", exact: true }),
   ).toBeVisible();
-  await page.keyboard.press("n");
-  await expect(page).toHaveURL(new RegExp(receipts[1].id));
   await expect(
-    page.getByRole("button", { name: "Edit receipt", exact: true }),
+    page.getByRole("button", { name: "Updating receipt queue…" }),
+  ).toBeDisabled();
+  await page.keyboard.press("n");
+  await expect(page).toHaveURL(new RegExp(middle.id));
+  releaseRefresh();
+  await expect(next).toBeEnabled();
+  await expect(
+    page.getByRole("heading", { name: "Edited merchant", exact: true }),
   ).toBeVisible();
-  await page.keyboard.press("e");
-  await expect(page.getByLabel("Merchant", { exact: true })).toHaveValue(
-    "Rimi",
+
+  page.once("dialog", (dialog) => dialog.accept());
+  const cash = page.waitForResponse((response) =>
+    response.url().endsWith(`/api/receipts/${middle.id}/cash`),
   );
-  await page.locator("h1").click();
-  await page.keyboard.press("e");
+  await page
+    .getByRole("button", { name: "Record cash payment", exact: true })
+    .click();
+  expect((await cash).ok()).toBe(true);
+  await expect(
+    page.getByText("This receipt is fully accounted for."),
+  ).toBeVisible();
+  expect(
+    (await (await page.request.get("/api/review/receipts")).json()).map(
+      (entry: { id: string }) => entry.id,
+    ),
+  ).not.toContain(middle.id);
+  await expect(next).toBeEnabled();
+  await page.keyboard.press("n");
+  await expect(page).toHaveURL(new RegExp(last.id));
+  await expect(
+    page.getByRole("button", { name: "Finish receipt review", exact: true }),
+  ).toBeEnabled();
   await page.keyboard.press("n");
   await expect(page).toHaveURL(/\/review\?tab=imports$/);
-  await expect(
-    page.getByRole("row").filter({ hasText: receipts[0].filename }),
-  ).toBeVisible();
+  await expect(firstRow).toBeVisible();
 });

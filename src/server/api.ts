@@ -63,6 +63,7 @@ import {
   spendingAnalysis,
   receiptDetail,
   receiptList,
+  nextReviewReceiptId,
   receiptPage,
   transactionFilters,
   transactionList,
@@ -86,7 +87,14 @@ import {
   storageFile,
   storeReceipt,
 } from "./receipts";
-import { MAX_EMAIL_SIZE, receiveEmail, readEmailMessage } from "./email";
+import {
+  MAX_EMAIL_SIZE,
+  emailReviewPage,
+  readEmailMessage,
+  receiveEmail,
+  retryEmail,
+  setEmailResolved,
+} from "./email";
 import {
   applyAllocations,
   autoMatchReceipt,
@@ -1082,6 +1090,16 @@ function dispatchApi(
     }
     if (route === "review/transactions" && method === "GET")
       return json(await transactionReviewQueue(params));
+    if (route === "review/receipts" && method === "GET")
+      return json(await receiptList(true));
+    if (route === "review/receipts/next" && method === "GET")
+      return json({
+        nextReceiptId: await nextReviewReceiptId(
+          uuid(params.get("after") || ""),
+        ),
+      });
+    if (route === "review/emails" && method === "GET")
+      return json(await emailReviewPage(params));
     if (route === "review" && method === "GET")
       return json({
         transactions: (
@@ -1090,9 +1108,7 @@ function dispatchApi(
           )
         ).rows,
         receipts: await receiptList(true),
-        emails: await query(
-          "SELECT id,sender,subject,status,error,received_at FROM inbound_emails WHERE status IN ('review','error') ORDER BY received_at DESC LIMIT 50",
-        ),
+        emails: (await emailReviewPage(new URLSearchParams())).rows,
       });
     if (route === "banks" && method === "GET")
       return json(
@@ -1375,7 +1391,7 @@ function dispatchApi(
     if (route === "emails" && method === "GET")
       return json(
         await query(
-          "SELECT id,sender,subject,status,error,receipt_ids,received_at FROM inbound_emails ORDER BY received_at DESC LIMIT 100",
+          "SELECT id,sender,subject,status,error,receipt_ids,received_at,resolved_at,retry_requested FROM inbound_emails ORDER BY received_at DESC LIMIT 100",
         ),
       );
     if (segments[0] === "emails" && segments.length === 2 && method === "GET")
@@ -1398,16 +1414,18 @@ function dispatchApi(
     }
     if (
       segments[0] === "emails" &&
-      segments[2] === "retry" &&
+      segments.length === 3 &&
       method === "POST"
     ) {
-      const id = uuid(segments[1]);
-      await query(
-        "UPDATE inbound_emails SET status='received',error=NULL WHERE id=$1",
-        [id],
-      );
-      await enqueue("email-parse", { emailId: id }, id);
-      return json({ ok: true }, 202);
+      const action = segments[2];
+      if (action === "retry") {
+        await retryEmail(uuid(segments[1]));
+        return json({ ok: true }, 202);
+      }
+      if (action === "resolve" || action === "reopen") {
+        await setEmailResolved(uuid(segments[1]), action === "resolve");
+        return json({ ok: true });
+      }
     }
     if (route === "imports" && method === "GET")
       return json(

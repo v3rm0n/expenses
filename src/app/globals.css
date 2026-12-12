@@ -1885,6 +1885,7 @@ input[type="color"]::-webkit-color-swatch {
   padding: 16px 20px;
   border-top: 1px solid var(--line);
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
   gap: 16px;
   align-items: center;
@@ -1892,6 +1893,10 @@ input[type="color"]::-webkit-color-swatch {
 
 .email-review strong {
   font-size: 13px;
+}
+
+.email-review small {
+  display: block;
 }
 
 .email-review p {

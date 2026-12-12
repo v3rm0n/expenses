@@ -801,6 +801,8 @@ export function SettingsView({ context: ctx }: { context: AppContext }) {
         status: string;
         error: string | null;
         received_at: string;
+        resolved_at: string | null;
+        retry_requested: boolean;
       }>
     >("emails", ctx.revision, 10000),
     imports = useData<
@@ -1138,10 +1140,12 @@ export function SettingsView({ context: ctx }: { context: AppContext }) {
                     <td>
                       <Badge
                         variant={
-                          email.status === "complete" ? "success" : "warning"
+                          email.status === "complete" || email.resolved_at
+                            ? "success"
+                            : "warning"
                         }
                       >
-                        {email.status}
+                        {email.resolved_at ? "resolved" : email.status}
                       </Badge>
                     </td>
                     <td>
@@ -1158,24 +1162,26 @@ export function SettingsView({ context: ctx }: { context: AppContext }) {
                         >
                           Original
                         </a>
-                        {!["complete", "verification"].includes(
-                          email.status,
-                        ) && (
-                          <button
-                            className="text-link"
-                            onClick={async () => {
-                              try {
-                                await api(`emails/${email.id}/retry`, {});
-                                ctx.notify("Email queued for retry.");
-                                ctx.refresh();
-                              } catch (e) {
-                                setError((e as Error).message);
-                              }
-                            }}
-                          >
-                            Retry
-                          </button>
-                        )}
+                        {!email.resolved_at &&
+                          !["complete", "verification"].includes(
+                            email.status,
+                          ) && (
+                            <button
+                              className="text-link"
+                              disabled={email.retry_requested}
+                              onClick={async () => {
+                                try {
+                                  await api(`emails/${email.id}/retry`, {});
+                                  ctx.notify("Email queued for retry.");
+                                  ctx.refresh();
+                                } catch (e) {
+                                  setError((e as Error).message);
+                                }
+                              }}
+                            >
+                              {email.retry_requested ? "Retry queued" : "Retry"}
+                            </button>
+                          )}
                       </div>
                     </td>
                   </tr>
