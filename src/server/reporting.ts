@@ -187,12 +187,7 @@ export async function spendingAnalysis(
   const priorMonth = priorMonthDate.toISOString().slice(0, 7);
   const priorWindow = periodWindow(priorMonth, periodMonths);
   const budgetPrefix = `spending-plan:${currency}:`;
-  const today = new Intl.DateTimeFormat("sv-SE", {
-    timeZone: config.timeZone,
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  }).format(new Date());
+  const today = dateInTimeZone(config.timeZone);
   const [
     months,
     categories,
