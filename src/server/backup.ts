@@ -1,8 +1,6 @@
-import { createCipheriv, randomBytes } from "node:crypto";
+import { createCipheriv, randomBytes, randomUUID } from "node:crypto";
 import { createReadStream, createWriteStream } from "node:fs";
 import {
-  chmod,
-  copyFile,
   mkdir,
   mkdtemp,
   open,
@@ -19,100 +17,25 @@ import { promisify } from "node:util";
 import { pipeline } from "node:stream/promises";
 import {
   DEFAULT_BACKUP_RETENTION,
+  isBackupDue,
   selectBackupsToPrune,
   type BackupFrequency,
   type BackupScheduleStatus,
 } from "../lib/alerts";
 import { config } from "./config";
 import { pool, query, type DB } from "./db";
-import { docker } from "./docker";
+import { postgresTools } from "./backup-postgres";
+import {
+  verifyReferencedDocuments,
+  syncPath,
+  snapshotDocuments,
+} from "./backup-documents";
 import { AppError } from "./errors";
 
 const exec = promisify(execFile);
-const BACKUP_MAGIC = Buffer.from("EXPENSES1");
+export const BACKUP_MAGIC = Buffer.from("EXPENSES1");
 const BACKUP_SCHEDULE_KEY = "backup:schedule";
-const BACKUP_LOCK_ID = 4317005;
-
-function dbArgs(url: string) {
-  const parsed = new URL(url);
-  return [
-    "--username",
-    decodeURIComponent(parsed.username),
-    "--dbname",
-    decodeURIComponent(parsed.pathname.slice(1)),
-  ];
-}
-
-async function dumpDatabase(databaseUrl: string, dumpPath: string) {
-  const parsed = new URL(databaseUrl);
-  const directArgs = [
-    ...(parsed.hostname ? ["--host", parsed.hostname] : []),
-    ...(parsed.port ? ["--port", parsed.port] : []),
-    ...dbArgs(databaseUrl),
-    "--format=custom",
-    "--no-owner",
-    "--no-privileges",
-    "--exclude-schema=pgboss",
-    "--file",
-    dumpPath,
-  ];
-  const env: NodeJS.ProcessEnv = { ...process.env };
-  if (parsed.password) env.PGPASSWORD = decodeURIComponent(parsed.password);
-  try {
-    await exec("pg_dump", directArgs, { env });
-    await chmod(dumpPath, 0o600);
-    return;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") throw error;
-  }
-  const dump = await docker([
-    "compose",
-    "--env-file",
-    ".env.local",
-    "exec",
-    "-T",
-    "db",
-    "pg_dump",
-    ...dbArgs(databaseUrl),
-    "--format=custom",
-    "--no-owner",
-    "--no-privileges",
-    "--exclude-schema=pgboss",
-  ]);
-  await writeFile(dumpPath, dump, { mode: 0o600 });
-}
-
-export async function copyDocuments(source: string, target: string) {
-  for (const folder of ["receipts", "emails"]) {
-    await mkdir(path.join(/* turbopackIgnore: true */ target, folder), {
-      recursive: true,
-      mode: 0o700,
-    });
-    const files = await readdir(
-      path.join(/* turbopackIgnore: true */ source, folder),
-      {
-        withFileTypes: true,
-      },
-    ).catch((error: NodeJS.ErrnoException) => {
-      if (error.code === "ENOENT") return [];
-      throw error;
-    });
-    for (const file of files) {
-      if (file.isFile()) {
-        const destination = path.join(
-          /* turbopackIgnore: true */ target,
-          folder,
-          file.name,
-        );
-        await copyFile(
-          path.join(/* turbopackIgnore: true */ source, folder, file.name),
-          destination,
-        );
-        await chmod(destination, 0o600);
-      }
-    }
-  }
-}
+export const BACKUP_LOCK_ID = 4317005;
 
 export async function writeBackup(
   databaseUrl: string,
@@ -121,12 +44,43 @@ export async function writeBackup(
   output: string,
 ) {
   const temporary = await mkdtemp(path.join(tmpdir(), "expenses-backup-"));
-  const partial = `${output}.partial`;
+  const partial = `${output}.${randomUUID()}.partial`;
   try {
-    // Originals are immutable and never deleted. Dump first, then copy files:
-    // any file referenced by this DB snapshot already exists in the store.
-    await dumpDatabase(databaseUrl, path.join(temporary, "database.dump"));
-    await copyDocuments(dataDir, path.join(temporary, "documents"));
+    const tools = postgresTools(databaseUrl, ["pg_dump", "pg_restore"]);
+    const dump = path.join(temporary, "database.dump");
+    await tools.withTarget(async (client) => {
+      await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+      const {
+        rows: [{ snapshot }],
+      } = await client.query<{ snapshot: string }>(
+        "SELECT pg_export_snapshot() AS snapshot",
+      );
+      await tools.run(
+        "pg_dump",
+        [
+          ...tools.connection,
+          "--no-password",
+          "--format=custom",
+          "--no-owner",
+          "--no-privileges",
+          "--exclude-schema=pgboss",
+          "--snapshot",
+          snapshot,
+        ],
+        { output: dump },
+      );
+      await client.query("COMMIT");
+    });
+    const references = await snapshotDocuments(
+      (args, files) => tools.run("pg_restore", args, files),
+      dump,
+      path.join(temporary, "document-references.sql"),
+    );
+    await verifyReferencedDocuments(
+      dataDir,
+      references,
+      path.join(temporary, "documents"),
+    );
     await writeFile(
       path.join(temporary, "manifest.json"),
       JSON.stringify({ version: 1, createdAt: new Date().toISOString() }),
@@ -141,17 +95,15 @@ export async function writeBackup(
       "database.dump",
       "documents",
     ]);
-    await mkdir(
-      path.dirname(path.resolve(/* turbopackIgnore: true */ output)),
-      {
-        recursive: true,
-        mode: 0o700,
-      },
+    const outputDir = path.dirname(
+      path.resolve(/* turbopackIgnore: true */ output),
     );
+    await mkdir(outputDir, { recursive: true, mode: 0o700 });
     const iv = randomBytes(12);
     const cipher = createCipheriv("aes-256-gcm", Buffer.from(key, "hex"), iv);
     await writeFile(partial, Buffer.concat([BACKUP_MAGIC, iv]), {
       mode: 0o600,
+      flag: "wx",
     });
     await pipeline(
       createReadStream(path.join(temporary, "archive.tar.gz")),
@@ -166,6 +118,7 @@ export async function writeBackup(
       await handle.close();
     }
     await rename(partial, output);
+    await syncPath(outputDir);
   } finally {
     await rm(temporary, { recursive: true, force: true });
     await rm(partial, { force: true });
@@ -181,6 +134,7 @@ function defaultBackupSchedule(): BackupScheduleStatus {
     lastBackupSize: null,
     lastStatus: null,
     lastError: null,
+    lastAutomaticFailureAt: null,
   };
 }
 
@@ -212,6 +166,10 @@ function normalizeBackupSchedule(raw: unknown): BackupScheduleStatus {
         ? obj.lastStatus
         : null,
     lastError: typeof obj.lastError === "string" ? obj.lastError : null,
+    lastAutomaticFailureAt:
+      typeof obj.lastAutomaticFailureAt === "string"
+        ? obj.lastAutomaticFailureAt
+        : null,
   };
 }
 
@@ -226,29 +184,30 @@ export async function getBackupSchedule(
   return normalizeBackupSchedule(row?.value);
 }
 
-async function persistBackupSchedule(
-  schedule: BackupScheduleStatus,
+async function updateBackupSchedule(
+  changes: Partial<BackupScheduleStatus>,
   db: DB = pool,
-) {
-  await query(
-    "INSERT INTO settings(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=now()",
-    [BACKUP_SCHEDULE_KEY, JSON.stringify(schedule)],
+): Promise<BackupScheduleStatus> {
+  const [row] = await query<{ value: unknown }>(
+    `INSERT INTO settings(key,value) VALUES($1,$2)
+     ON CONFLICT(key) DO UPDATE SET
+       value=(CASE WHEN jsonb_typeof(settings.value)='object' THEN settings.value ELSE '{}'::jsonb END) || excluded.value,
+       updated_at=now()
+     RETURNING value`,
+    [BACKUP_SCHEDULE_KEY, JSON.stringify(changes)],
     db,
   );
+  return normalizeBackupSchedule(row.value);
 }
 
 export async function saveBackupSchedule(input: {
   frequency: BackupFrequency;
   retentionCount: number;
 }): Promise<BackupScheduleStatus> {
-  const existing = await getBackupSchedule();
-  const next: BackupScheduleStatus = {
-    ...existing,
+  return updateBackupSchedule({
     frequency: input.frequency,
     retentionCount: Math.min(90, Math.max(1, Math.round(input.retentionCount))),
-  };
-  await persistBackupSchedule(next);
-  return next;
+  });
 }
 
 export async function pruneBackupDirectory(
@@ -273,8 +232,7 @@ export async function pruneBackupDirectory(
 
 export async function runScheduledBackup(options?: {
   backupDir?: string;
-  throwOnBusy?: boolean;
-  throwOnError?: boolean;
+  manual?: boolean;
 }): Promise<BackupScheduleStatus> {
   const db = await pool.connect();
   let acquired = false;
@@ -285,20 +243,23 @@ export async function runScheduledBackup(options?: {
       db,
     );
     acquired = Boolean(lock?.acquired);
-    if (!acquired) {
-      if (options?.throwOnBusy) {
-        throw new AppError("A backup is already in progress.", 409);
-      }
-      return await getBackupSchedule(db);
-    }
+    if (!acquired && options?.manual)
+      throw new AppError("A backup or restore is already in progress.", 409);
 
     const schedule = await getBackupSchedule(db);
+    if (!acquired || (!options?.manual && !isBackupDue(schedule)))
+      return schedule;
+
     const dir = path.resolve(
       /* turbopackIgnore: true */ options?.backupDir || config.backupDir,
     );
-    const filename = `expenses-${new Date().toISOString().replace(/[:.]/g, "-")}.enc`;
+    const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
+    const filename = options?.manual
+      ? `expenses-manual-${timestamp}-${randomUUID()}.enc`
+      : `expenses-scheduled-${timestamp}-${randomUUID()}.enc`;
     const output = path.join(dir, filename);
 
+    let size: number;
     try {
       await writeBackup(
         config.databaseUrl,
@@ -306,32 +267,50 @@ export async function runScheduledBackup(options?: {
         config.encryptionKey,
         output,
       );
-      const info = await stat(output);
-      await pruneBackupDirectory(dir, schedule.retentionCount);
-      const updated: BackupScheduleStatus = {
-        ...schedule,
-        lastBackupAt: new Date().toISOString(),
-        lastBackupFile: filename,
-        lastBackupSize: info.size,
-        lastStatus: "ok",
-        lastError: null,
-      };
-      await persistBackupSchedule(updated, db);
-      return updated;
+      size = (await stat(output)).size;
     } catch (error) {
       const message =
         error instanceof Error ? error.message : "Encrypted backup failed.";
-      const failed: BackupScheduleStatus = {
-        ...schedule,
-        lastStatus: "error",
-        lastError: message,
-      };
-      await persistBackupSchedule(failed, db);
-      if (options?.throwOnError) {
-        throw new AppError(message, 500);
-      }
+      const failed = await updateBackupSchedule(
+        {
+          lastStatus: "error",
+          lastError: message,
+          ...(options?.manual
+            ? {}
+            : { lastAutomaticFailureAt: new Date().toISOString() }),
+        },
+        db,
+      );
+      if (options?.manual) throw new AppError(message, 500);
       return failed;
     }
+
+    const updated = await updateBackupSchedule(
+      {
+        lastBackupAt: new Date().toISOString(),
+        lastBackupFile: filename,
+        lastBackupSize: size,
+        lastStatus: "ok",
+        lastError: null,
+        lastAutomaticFailureAt: null,
+      },
+      db,
+    );
+    if (!options?.manual) {
+      try {
+        await pruneBackupDirectory(dir, updated.retentionCount);
+      } catch {
+        return updateBackupSchedule(
+          {
+            lastStatus: "error",
+            lastError:
+              "Encrypted backup saved, but scheduled retention could not finish.",
+          },
+          db,
+        );
+      }
+    }
+    return updated;
   } finally {
     if (acquired) {
       await query("SELECT pg_advisory_unlock($1)", [BACKUP_LOCK_ID], db).catch(

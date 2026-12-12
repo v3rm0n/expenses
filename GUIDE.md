@@ -79,7 +79,7 @@ Open the printed setup link to create the owner account. The app listens on `127
 
 To update, repeat the `pull` and `up -d` commands. Set `EXPENSES_IMAGE=ghcr.io/v3rm0n/expenses:sha-<full-commit-sha>` in `.env.local` to select a particular published commit instead of `latest`.
 
-Bank signing keys must be mounted separately, read-only, and `ENABLE_BANKING_PRIVATE_KEY_PATH` must point to their path inside the container. If the GHCR package is private, authenticate with `docker login ghcr.io` before pulling. See [Back up and restore](#back-up-and-restore) for instructions for your installation.
+Bank signing keys must be mounted separately, read-only, and `ENABLE_BANKING_PRIVATE_KEY_PATH` must point to their path inside the container. If the GHCR package is private, authenticate with `docker login ghcr.io` before pulling. The image includes the backup and restore commands. See [Back up and restore](#back-up-and-restore) for the recovery procedure.
 
 Build and run a local image with:
 
@@ -297,18 +297,38 @@ npm run backup
 npm run backup -- /path/to/expenses.enc
 ```
 
-Backups contain a PostgreSQL snapshot and original receipt/email files, encrypted with AES-256-GCM using `ENCRYPTION_KEY`. Originals are immutable and retained; the database is dumped first, then originals are copied so every file referenced by the snapshot is included. A live backup may include additional unreferenced files uploaded during the dump, which does not duplicate ledger entries. Queue jobs and OCR caches are excluded. After restore, the worker recreates its queues and recovers unfinished imports from the database.
+Backups contain a PostgreSQL snapshot and the original receipt and email files it references. Each referenced path and SHA-256 hash must match before the encrypted archive is published. Backups can run during uploads because the snapshot establishes which files are required. The archive uses AES-256-GCM with `ENCRYPTION_KEY`.
 
-Copy encrypted backups off this machine and keep **the original encryption key and signing key separately**. The backup does not contain `.env.local` or the signing key. Restoring without the original encryption key is impossible. A new backup filename is generated on every run. Schedule `npm run backup` using your preferred local scheduler; no automatic retention/delete policy has been installed.
+In **Settings → Scheduled backups**, choose daily or weekly backups and how many scheduled archives to keep. Retention runs only after a successful automatic backup. **Run backup now** saves an archive outside scheduled retention and resets the interval until the next automatic backup. CLI backups and older `expenses-<timestamp>.enc` archives are kept until you remove them yourself. The worker retries automatic failures after at least an hour.
 
-To replace the configured database, stop the app and worker first, retain your `.env.local`, then run:
+Copy encrypted archives off the machine and keep **the original encryption key and signing key separately**. Store `.env.local` separately as well. You need the original encryption key to restore.
+
+### Restore from source
+
+Stop the app and worker before recovery. Check that `DATABASE_URL` points to the intended dedicated Expenses database and `DATA_DIR` points to its document store. Keep an encrypted backup of the current deployment if possible. Install PostgreSQL client tools (`pg_dump`, `pg_restore` and `psql`) at least as recent as the source server. On a source checkout using the local Compose database, the commands can also use its client tools after verifying that the service reaches the configured database.
 
 ```sh
-npm run restore -- /path/to/expenses.enc --confirm-replace
+npm run restore -- /path/to/backup.enc --confirm-replace
 npm start
 ```
 
-The explicit replacement flag prevents accidental CLI restores. The archive is authenticated and checked before touching the database. Database restoration uses a single transaction. Original files are restored, cached jobs are discarded, and browser sessions/bank authorization states are cleared. A full encrypted backup/restore and tamper rejection were verified against isolated databases.
+Restore authenticates the archive and verifies the dump's referenced document hashes, including in older archives. It stages the documents on the destination volume and adds them at their content-addressed paths before the database transaction starts. An existing file at one of those paths must have the expected hash. If a collision fails verification, retain a copy of the existing document store and move the reported conflicting file aside before retrying. The database transaction replaces the app's public schema, drops its worker queue, and clears web sessions, bank authorization states, authentication attempts, and the worker heartbeat. Restart the app and sign in again after a successful restore.
+
+A database error rolls back the transaction. Verified originals already added to the volume are safe to leave in place and the restore can be retried. If the connection drops at commit, inspect the target before restarting. Either database state has access to its originals. To reverse a completed restoration, follow the same procedure with the previous encrypted backup.
+
+### Restore the container deployment
+
+Run from the deployment directory with its existing Compose files and `.env.local`. Put the encrypted archive in that directory with read permissions for the app container user. Keep the database service running and use the app image's tools in a one-off container with the app's usual database settings and document volume.
+
+```sh
+docker compose --env-file .env.local -f compose.yaml -f compose.container.yaml stop app
+docker compose --env-file .env.local -f compose.yaml -f compose.container.yaml run --rm --no-deps \
+  --volume "$PWD/recovery.enc:/tmp/recovery.enc:ro" app \
+  npm run restore -- /tmp/recovery.enc --confirm-replace
+docker compose --env-file .env.local -f compose.yaml -f compose.container.yaml up -d app
+```
+
+The same `run --rm --no-deps app` invocation with `npm run backup` saves a manual archive in the mounted backup directory. Use the same Compose project and overrides as the running deployment so the one-off container mounts the intended volume.
 
 ## Checks
 

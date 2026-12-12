@@ -38,7 +38,7 @@ COPY --from=build --chown=node:node /app/.next ./.next
 COPY next.config.ts ./
 COPY src ./src
 COPY migrations ./migrations
-COPY scripts/run.ts scripts/worker.ts scripts/docker.ts scripts/setup.ts scripts/migrate.ts ./scripts/
+COPY scripts/run.ts scripts/worker.ts scripts/docker.ts scripts/setup.ts scripts/migrate.ts scripts/backup.ts scripts/restore.ts scripts/archive.ts ./scripts/
 COPY LICENSE ./
 RUN mkdir -p /app/.data && chown node:node /app/.data
 

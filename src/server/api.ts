@@ -1343,9 +1343,7 @@ function dispatchApi(
       return json(await saveBackupSchedule(input));
     }
     if (route === "settings/backup/run" && method === "POST") {
-      return json(
-        await runScheduledBackup({ throwOnBusy: true, throwOnError: true }),
-      );
+      return json(await runScheduledBackup({ manual: true }));
     }
     if (route === "settings/lidl" && method === "POST") {
       const input = apiInputs.lidlSave.parse(await request.json());

@@ -1967,7 +1967,7 @@ function BackupSchedulePanel({ context: ctx }: { context: AppContext }) {
     <section className="panel">
       <SectionTitle
         title="Scheduled backups"
-        description="Run encrypted database and receipt backups automatically and prune old archives."
+        description="Run encrypted backups automatically and keep the latest scheduled archives."
       />
       {backup.loading && !data ? (
         <Loading />
@@ -2029,7 +2029,7 @@ function BackupSchedulePanel({ context: ctx }: { context: AppContext }) {
                 </select>
               </label>
               <label>
-                Keep latest backups
+                Keep latest scheduled backups
                 <input
                   type="number"
                   min={1}
@@ -2055,9 +2055,8 @@ function BackupSchedulePanel({ context: ctx }: { context: AppContext }) {
               </button>
             </div>
             <p className="muted small">
-              Automated backups use the same AES-256-GCM format as{" "}
-              <code>npm run backup</code> and are stored in the configured
-              backups directory.
+              Run backup now saves an archive outside scheduled retention and
+              resets the interval until the next automatic backup.
             </p>
           </form>
         </>

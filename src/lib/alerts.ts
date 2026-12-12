@@ -50,6 +50,7 @@ export type BackupScheduleStatus = {
   lastBackupSize: number | null;
   lastStatus: "ok" | "error" | null;
   lastError: string | null;
+  lastAutomaticFailureAt: string | null;
 };
 
 export type BankConnectionHealth = {
@@ -496,8 +497,8 @@ export function formatWebhookRequest(
   };
 }
 
-const AUTOMATED_BACKUP_PATTERN =
-  /^expenses-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z\.enc$/;
+export const AUTOMATED_BACKUP_PATTERN =
+  /^expenses-scheduled-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z-[a-f0-9-]{36}\.enc$/;
 
 export function selectBackupsToPrune(
   filenames: string[],
@@ -511,10 +512,13 @@ export function selectBackupsToPrune(
 }
 
 export function isBackupDue(
-  schedule: Pick<BackupScheduleStatus, "frequency" | "lastBackupAt">,
+  schedule: Pick<BackupScheduleStatus, "frequency" | "lastBackupAt"> &
+    Partial<Pick<BackupScheduleStatus, "lastAutomaticFailureAt">>,
   now: Date = new Date(),
 ): boolean {
   if (schedule.frequency === "off") return false;
+  const failedAt = Date.parse(schedule.lastAutomaticFailureAt ?? "");
+  if (now.valueOf() - failedAt < 60 * 60 * 1000) return false;
   if (!schedule.lastBackupAt) return true;
   const lastMs = new Date(schedule.lastBackupAt).valueOf();
   if (!Number.isFinite(lastMs)) return true;

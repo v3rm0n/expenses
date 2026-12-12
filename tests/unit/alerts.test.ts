@@ -355,17 +355,17 @@ describe("webhook payload formatting", () => {
 describe("backup retention pruning and schedule timing", () => {
   it("selects only older automated backup archives beyond retentionCount", () => {
     const files = [
-      "expenses-2026-05-10T02-00-00-000Z.enc",
-      "expenses-2026-05-12T02-00-00-000Z.enc",
-      "expenses-2026-05-11T02-00-00-000Z.enc",
-      "expenses-2026-05-14T02-00-00-000Z.enc",
-      "expenses-2026-05-13T02-00-00-000Z.enc",
+      "expenses-scheduled-2026-05-10T02-00-00-000Z-12345678-1234-1234-1234-123456789abc.enc",
+      "expenses-scheduled-2026-05-12T02-00-00-000Z-12345678-1234-1234-1234-123456789abc.enc",
+      "expenses-scheduled-2026-05-11T02-00-00-000Z-12345678-1234-1234-1234-123456789abc.enc",
+      "expenses-scheduled-2026-05-14T02-00-00-000Z-12345678-1234-1234-1234-123456789abc.enc",
+      "expenses-scheduled-2026-05-13T02-00-00-000Z-12345678-1234-1234-1234-123456789abc.enc",
       "manual-archive.enc",
       "README.txt",
     ];
     expect(selectBackupsToPrune(files, 3)).toEqual([
-      "expenses-2026-05-11T02-00-00-000Z.enc",
-      "expenses-2026-05-10T02-00-00-000Z.enc",
+      "expenses-scheduled-2026-05-11T02-00-00-000Z-12345678-1234-1234-1234-123456789abc.enc",
+      "expenses-scheduled-2026-05-10T02-00-00-000Z-12345678-1234-1234-1234-123456789abc.enc",
     ]);
   });
 
@@ -373,21 +373,25 @@ describe("backup retention pruning and schedule timing", () => {
     const dir = await mkdtemp(path.join(tmpdir(), "expenses-prune-test-"));
     try {
       const files = [
-        "expenses-2026-05-01T00-00-00-000Z.enc",
-        "expenses-2026-05-02T00-00-00-000Z.enc",
-        "expenses-2026-05-03T00-00-00-000Z.enc",
+        "expenses-scheduled-2026-05-01T00-00-00-000Z-12345678-1234-1234-1234-123456789abc.enc",
+        "expenses-scheduled-2026-05-02T00-00-00-000Z-12345678-1234-1234-1234-123456789abc.enc",
+        "expenses-scheduled-2026-05-03T00-00-00-000Z-12345678-1234-1234-1234-123456789abc.enc",
         "custom-keep.enc",
+        "expenses-2026-05-01T00-00-00-000Z.enc",
       ];
       for (const name of files) {
         await writeFile(path.join(dir, name), "synthetic-backup");
       }
       const removed = await pruneBackupDirectory(dir, 2);
-      expect(removed).toEqual(["expenses-2026-05-01T00-00-00-000Z.enc"]);
+      expect(removed).toEqual([
+        "expenses-scheduled-2026-05-01T00-00-00-000Z-12345678-1234-1234-1234-123456789abc.enc",
+      ]);
       const remaining = (await readdir(dir)).sort();
       expect(remaining).toEqual([
         "custom-keep.enc",
-        "expenses-2026-05-02T00-00-00-000Z.enc",
-        "expenses-2026-05-03T00-00-00-000Z.enc",
+        "expenses-2026-05-01T00-00-00-000Z.enc",
+        "expenses-scheduled-2026-05-02T00-00-00-000Z-12345678-1234-1234-1234-123456789abc.enc",
+        "expenses-scheduled-2026-05-03T00-00-00-000Z-12345678-1234-1234-1234-123456789abc.enc",
       ]);
     } finally {
       await rm(dir, { recursive: true, force: true });
