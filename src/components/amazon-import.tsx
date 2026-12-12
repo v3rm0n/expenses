@@ -3,12 +3,11 @@ import { ISODateInput } from "./iso-date-input";
 import { useEffect, useRef, useState } from "react";
 import { ArrowUpRight, Upload } from "lucide-react";
 import { api, ErrorMessage, SectionTitle, type AppContext } from "./ui";
+import { dateInTimeZone } from "../lib/dates";
 import { downloadAmazonInvoices } from "../lib/amazon-browser";
 
 export function AmazonImport({ context: ctx }: { context: AppContext }) {
-  const today = new Intl.DateTimeFormat("sv-SE", {
-    timeZone: "Europe/Tallinn",
-  }).format(new Date());
+  const today = dateInTimeZone(ctx.state.timeZone);
   const [from, setFrom] = useState(`${Number(today.slice(0, 4)) - 1}-01-01`);
   const [to, setTo] = useState(today);
   const [error, setError] = useState<string | null>(null);

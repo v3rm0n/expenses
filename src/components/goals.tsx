@@ -8,6 +8,7 @@ import {
   emptyPlan,
   projectsDailyPace,
   type SpendingPlan,
+  type SpendingPlanSnapshot,
   type FinancialOverview,
 } from "../lib/spending-plan";
 import type {
@@ -18,6 +19,7 @@ import type {
 } from "../lib/recurring";
 import {
   api,
+  ApiError,
   useData,
   Loading,
   ErrorMessage,
@@ -78,7 +80,7 @@ export function GoalsView({ context: ctx }: { context: AppContext }) {
       <PlanForm
         key={`${ctx.month}-${ctx.currency}`}
         context={ctx}
-        initial={data.plan}
+        initial={data}
         billMatches={data.billMatches}
         queuedBill={queuedBill}
         billsSectionRef={billsSectionRef}
@@ -164,7 +166,7 @@ function PlanForm({
   onDraftMatchKeysChange,
 }: {
   context: AppContext;
-  initial: SpendingPlan;
+  initial: SpendingPlanSnapshot;
   billMatches: BillMatchResult[];
   queuedBill: { seq: number; charge: RecurringCharge } | null;
   billsSectionRef: React.RefObject<HTMLFieldSetElement | null>;
@@ -173,7 +175,11 @@ function PlanForm({
   const spendingCategories = ctx.state.categories.filter(
     (category) => !["investments", "pension"].includes(category.id),
   );
-  const [draft, setDraft] = useState(() => draftFrom(initial, ctx.currency));
+  const [draft, setDraft] = useState(() =>
+    draftFrom(initial.plan, ctx.currency),
+  );
+  const [revisions, setRevisions] = useState(initial.revisions);
+  const [conflict, setConflict] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
@@ -258,18 +264,40 @@ function PlanForm({
           matchPattern: row.matchPattern.trim() || null,
         })),
       };
-      await api("spending-plan", {
+      const saved = await api<SpendingPlanSnapshot>("spending-plan", {
         month: ctx.month,
         currency: ctx.currency,
         plan,
+        revisions,
       });
+      setRevisions(saved.revisions);
+      setConflict(false);
       setMessage(
         "Plan saved. Overview estimates and goal progress are updated.",
       );
       ctx.refresh();
       ctx.notify("Spending plan saved.");
     } catch (e) {
+      if (e instanceof ApiError && e.status === 409) setConflict(true);
       setError(e instanceof Error ? e.message : "Could not save your plan.");
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function reloadPlan() {
+    setBusy(true);
+    try {
+      const latest = await api<SpendingPlanSnapshot>(
+        `spending-plan?month=${ctx.month}&currency=${ctx.currency}`,
+      );
+      setDraft(draftFrom(latest.plan, ctx.currency));
+      setRevisions(latest.revisions);
+      setConflict(false);
+      setError(null);
+      setMessage("Latest plan loaded.");
+      ctx.refresh();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not reload your plan.");
     } finally {
       setBusy(false);
     }
@@ -289,8 +317,6 @@ function PlanForm({
       const plan = {
         ...emptyPlan(),
         ...result.plan,
-        investmentAnnual: initial.investmentAnnual,
-        pensionAnnual: initial.pensionAnnual,
         cashBalance: null,
         nextPayday: null,
         bills: result.plan.bills.map((bill) => ({
@@ -298,7 +324,11 @@ function PlanForm({
           status: "unpaid" as const,
         })),
       };
-      setDraft(draftFrom(plan, ctx.currency));
+      setDraft((previous) => ({
+        ...draftFrom(plan, ctx.currency),
+        investmentAnnual: previous.investmentAnnual,
+        pensionAnnual: previous.pensionAnnual,
+      }));
       setMessage(
         "Previous month copied. Check dates and amounts, then save this month’s plan.",
       );
@@ -346,6 +376,22 @@ function PlanForm({
       />
       <form className="spending-plan-form" onSubmit={save}>
         <ErrorMessage message={error} />
+        {conflict && (
+          <div className="notice">
+            <p>
+              Your draft is still here. Reloading replaces it with the latest
+              saved values.
+            </p>
+            <button
+              type="button"
+              className="button subtle"
+              disabled={busy}
+              onClick={reloadPlan}
+            >
+              Reload latest plan
+            </button>
+          </div>
+        )}
         {message && (
           <p className="notice" role="status">
             {message}
@@ -736,7 +782,11 @@ function PlanForm({
             Plans are saved per month and currency. Annual goals apply to the
             whole selected year.
           </span>
-          <button type="submit" className="button primary" disabled={busy}>
+          <button
+            type="submit"
+            className="button primary"
+            disabled={busy || conflict}
+          >
             {busy ? "Saving…" : "Save spending plan"}
           </button>
         </div>

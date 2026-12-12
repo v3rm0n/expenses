@@ -26,7 +26,9 @@ import type { BankTransaction } from "../src/lib/types";
 const database = await isolatedDatabase("integration"),
   restored = await isolatedDatabase("restore");
 const temporary = await mkdtemp(path.join(tmpdir(), "expenses-test-"));
-process.env.DATABASE_URL = database.url;
+const databaseInDifferentTimeZone = new URL(database.url);
+databaseInDifferentTimeZone.searchParams.set("options", "-c TimeZone=UTC");
+process.env.DATABASE_URL = databaseInDifferentTimeZone.toString();
 process.env.DATA_DIR = path.join(temporary, "originals");
 const signingKey = generateKeyPairSync("rsa", {
   modulusLength: 2048,
@@ -449,9 +451,8 @@ try {
       const { saveSpendingPlan, loadSpendingPlan, financialOverview } =
         await import("../src/server/spending-plan");
       const { emptyPlan } = await import("../src/lib/spending-plan");
-      const today = new Intl.DateTimeFormat("sv-SE", {
-        timeZone: "Europe/Tallinn",
-      }).format(new Date());
+      const { dateInTimeZone } = await import("../src/lib/dates");
+      const today = dateInTimeZone(config.timeZone);
       const month = today.slice(0, 7);
       const [account] = await query(
         "INSERT INTO accounts(identification_hash,name,currency) VALUES('planning-test','Planning test','BRL') RETURNING id",
@@ -499,20 +500,31 @@ try {
           investmentAnnual: 12000,
           budgets: [{ categoryId: "groceries", amount: 20000, flexible: true }],
         };
-        const saved = await saveSpendingPlan(month, "BRL", plan);
+        const initial = await loadSpendingPlan(month, "BRL");
+        const saved = await saveSpendingPlan(
+          month,
+          "BRL",
+          plan,
+          initial.revisions,
+        );
         assert.ok(saved.cashUpdatedAt);
         assert.deepEqual((await loadSpendingPlan(month, "BRL")).plan, plan);
-        const same = await saveSpendingPlan(month, "BRL", {
-          ...plan,
-          income: 110000,
-        });
+        const same = await saveSpendingPlan(
+          month,
+          "BRL",
+          {
+            ...plan,
+            income: 110000,
+          },
+          saved.revisions,
+        );
         assert.equal(same.cashUpdatedAt, saved.cashUpdatedAt);
         const other = await loadSpendingPlan(
           `${month.slice(0, 4)}-${month.endsWith("-01") ? "02" : "01"}`,
           "BRL",
         );
         assert.equal(other.saved, false);
-        assert.equal(other.plan.income, null);
+        assert.equal(other.plan.income, month.endsWith("-01") ? 110000 : null);
         assert.equal(other.plan.investmentAnnual, 12000);
         assert.equal(
           (await loadSpendingPlan(month, "AUD")).plan.investmentAnnual,
@@ -549,12 +561,17 @@ try {
           [account.id],
         );
         await assert.rejects(
-          saveSpendingPlan(month, "BRL", {
-            ...plan,
-            budgets: [
-              { categoryId: "nonexistent", amount: 10, flexible: true },
-            ],
-          }),
+          saveSpendingPlan(
+            month,
+            "BRL",
+            {
+              ...plan,
+              budgets: [
+                { categoryId: "nonexistent", amount: 10, flexible: true },
+              ],
+            },
+            same.revisions,
+          ),
           /existing spending categories/,
         );
       } finally {
@@ -568,6 +585,181 @@ try {
             `annual-goals:BRL:${month.slice(0, 4)}`,
           ]);
         });
+      }
+    },
+  );
+  await check(
+    "plan revisions guard concurrent edits, shared years and inherited plans",
+    async () => {
+      const { saveSpendingPlan, loadSpendingPlan } =
+        await import("../src/server/spending-plan");
+      const currency = "ISK";
+      const [january, february, march] = ["2030-01", "2030-02", "2030-03"];
+      const status409 = { status: 409 };
+      try {
+        const blank = await loadSpendingPlan(january, currency);
+        const competing = await Promise.allSettled(
+          [10, 20].map((buffer) =>
+            saveSpendingPlan(
+              january,
+              currency,
+              { ...blank.plan, buffer },
+              blank.revisions,
+            ),
+          ),
+        );
+        const [winner] = competing.filter(
+          (result) => result.status === "fulfilled",
+        );
+        const [loser] = competing.filter(
+          (result) => result.status === "rejected",
+        );
+        assert.ok(winner);
+        assert.equal(loser?.reason.status, 409);
+        const first = await loadSpendingPlan(january, currency);
+        assert.deepEqual(first, winner.value);
+
+        const inherited = await loadSpendingPlan(february, currency);
+        assert.equal(inherited.inheritedFrom, january);
+        await saveSpendingPlan(
+          january,
+          currency,
+          { ...first.plan, buffer: 42 },
+          first.revisions,
+        );
+        await assert.rejects(
+          saveSpendingPlan(
+            february,
+            currency,
+            { ...inherited.plan, spendingLimit: 50 },
+            inherited.revisions,
+          ),
+          status409,
+        );
+
+        const olderSource = await loadSpendingPlan(march, currency);
+        const freshFebruary = await loadSpendingPlan(february, currency);
+        const savedFebruary = await saveSpendingPlan(
+          february,
+          currency,
+          { ...freshFebruary.plan, spendingLimit: 50 },
+          freshFebruary.revisions,
+        );
+        await assert.rejects(
+          saveSpendingPlan(
+            march,
+            currency,
+            olderSource.plan,
+            olderSource.revisions,
+          ),
+          status409,
+        );
+        assert.equal(
+          (await loadSpendingPlan(march, currency)).inheritedFrom,
+          february,
+        );
+
+        const freshJanuary = await loadSpendingPlan(january, currency);
+        const januaryWithTarget = await saveSpendingPlan(
+          january,
+          currency,
+          { ...freshJanuary.plan, investmentAnnual: 5000 },
+          freshJanuary.revisions,
+        );
+        assert.equal(
+          januaryWithTarget.revisions.monthly,
+          freshJanuary.revisions.monthly,
+        );
+        await assert.rejects(
+          saveSpendingPlan(
+            february,
+            currency,
+            { ...savedFebruary.plan, buffer: 30 },
+            savedFebruary.revisions,
+          ),
+          status409,
+        );
+        const currentFebruary = await loadSpendingPlan(february, currency);
+        assert.equal(currentFebruary.plan.investmentAnnual, 5000);
+        assert.equal(currentFebruary.plan.buffer, 42);
+        assert.equal(
+          currentFebruary.revisions.monthly,
+          savedFebruary.revisions.monthly,
+        );
+        const reconciled = await saveSpendingPlan(
+          february,
+          currency,
+          { ...currentFebruary.plan, buffer: 30 },
+          currentFebruary.revisions,
+        );
+        assert.equal(reconciled.plan.buffer, 30);
+        assert.equal(reconciled.plan.investmentAnnual, 5000);
+        assert.equal(
+          reconciled.revisions.annual,
+          januaryWithTarget.revisions.annual,
+        );
+      } finally {
+        await query("DELETE FROM settings WHERE key=ANY($1::text[])", [
+          [january, february, march]
+            .map((month) => `spending-plan:${currency}:${month}`)
+            .concat(`annual-goals:${currency}:2030`),
+        ]);
+      }
+    },
+  );
+  await check(
+    "pending windows use the app day across DST even in a different database timezone",
+    async () => {
+      const { financialOverview } = await import("../src/server/spending-plan");
+      const { monthBillMatchTransactions } =
+        await import("../src/server/recurring");
+      const zone = config.timeZone;
+      const currency = "NZD";
+      const [account] = await query(
+        "INSERT INTO accounts(identification_hash,name,currency) VALUES('timezone-test','Timezone test',$1) RETURNING id",
+        [currency],
+      );
+      try {
+        config.timeZone = "America/New_York";
+        const [databaseZone] = await query(
+          "SELECT current_setting('TimeZone') AS zone",
+        );
+        assert.equal(databaseZone.zone, "UTC");
+        await query(
+          `INSERT INTO transactions(account_id,source_key,amount,kind,status,booked_at,value_at,merchant,currency,created_at)
+         VALUES ($1,'outside',-10,'expense','PDNG',NULL,NULL,'Outside',$2,'2026-03-08T04:59:00Z'),
+                ($1,'inside',-20,'expense','PDNG',NULL,NULL,'Inside',$2,'2026-03-08T05:00:00Z'),
+                ($1,'calendar-date',-30,'expense','PDNG',NULL,'2026-03-08','Calendar',$2,'2026-03-08T04:59:00Z')`,
+          [account.id, currency],
+        );
+        const before = new Date("2026-04-07T03:59:00Z");
+        const after = new Date("2026-04-07T04:00:00Z");
+        assert.equal(
+          (await overview("2026-04", currency, 1, before)).pending.amount,
+          60,
+        );
+        assert.equal(
+          (await overview("2026-04", currency, 1, after)).pending.amount,
+          50,
+        );
+        const report = await financialOverview("2026-04", currency, after);
+        assert.equal(report.today, "2026-04-07");
+        assert.equal(report.pending.spending, 50);
+        assert.deepEqual(
+          (await monthBillMatchTransactions("2026-04", currency, report.today))
+            .map(({ merchant, date }) => [merchant, date])
+            .sort(),
+          [
+            ["Calendar", "2026-03-08"],
+            ["Inside", "2026-03-08"],
+          ],
+        );
+      } finally {
+        config.timeZone = zone;
+        await query("DELETE FROM transactions WHERE account_id=$1", [
+          account.id,
+        ]);
+        await query("DELETE FROM accounts WHERE id=$1", [account.id]);
       }
     },
   );
@@ -4877,6 +5069,26 @@ KUUPÄEV: 02.10.2026`;
           ["categories"],
         );
         assert.equal(transportReply.status, 403);
+
+        const period = { month: "2031-02", currency: "JPY" };
+        const planning = await successful("get_spending_plan", period);
+        assert.ok(planning.plan && typeof planning.plan === "object");
+        const planDraft = {
+          ...period,
+          plan: { ...planning.plan, income: 10000 },
+          revisions: planning.revisions,
+        };
+        await successful("save_spending_plan", { body: planDraft });
+        const stalePlan = await call("save_spending_plan", {
+          body: { ...planDraft, plan: { ...planDraft.plan, income: 12000 } },
+        });
+        assert.equal(stalePlan.isError, true);
+        assert.equal(stalePlan.structuredContent?.status, 409);
+        const latestPlan = await successful("get_spending_plan", period);
+        assert.deepEqual(latestPlan.plan, planDraft.plan);
+        await query("DELETE FROM settings WHERE key=$1", [
+          "spending-plan:JPY:2031-02",
+        ]);
 
         const body = {
           merchant: "MCP test cash shop",

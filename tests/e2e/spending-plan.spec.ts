@@ -294,6 +294,9 @@ test("spending plans persist, update allowance and annual goals, and work on nar
   await expect(
     page.getByRole("heading", { name: "Receipt coverage" }),
   ).toBeVisible();
+  const { revisions } = await (
+    await page.request.get(`/api/spending-plan?month=${month}&currency=CHF`)
+  ).json();
   for (const plan of [
     { ...emptyPlan(), income: -1 },
     { ...emptyPlan(), income: 1.5 },
@@ -315,7 +318,7 @@ test("spending plans persist, update allowance and annual goals, and work on nar
       (
         await page.request.post("/api/spending-plan", {
           headers,
-          data: { month, currency: "CHF", plan },
+          data: { month, currency: "CHF", plan, revisions },
         })
       ).status(),
     ).toBe(400);
@@ -324,6 +327,86 @@ test("spending plans persist, update allowance and annual goals, and work on nar
     (await page.request.get("/api/financial-overview?month=2026-13")).status(),
   ).toBe(400);
   expect(pageErrors).toEqual([]);
+});
+
+test("a stale annual target keeps the user's monthly draft until reload", async ({
+  page,
+}) => {
+  const status = await (await page.request.get("/api/auth/status")).json();
+  const login = await page.request.post(
+    status.needsSetup ? "/api/auth/setup" : "/api/auth/login",
+    {
+      headers,
+      data: status.needsSetup
+        ? {
+            name: "Test owner",
+            password,
+            token: "expenses-test-setup-token-only",
+          }
+        : { password },
+    },
+  );
+  expect(login.ok()).toBe(true);
+  const currency = "CAD";
+  const month = "2030-02";
+  const january = "2030-01";
+  const february = await (
+    await page.request.get(
+      `/api/spending-plan?month=${month}&currency=${currency}`,
+    )
+  ).json();
+  const seed = await page.request.post("/api/spending-plan", {
+    headers,
+    data: {
+      month,
+      currency,
+      plan: february.plan,
+      revisions: february.revisions,
+    },
+  });
+  expect(seed.ok()).toBe(true);
+  await page.goto(`/goals?month=${month}&currency=${currency}`);
+  const buffer = page.getByLabel("Cash buffer", { exact: true });
+  const annualTarget = page.getByLabel("Investment target for 2030");
+  await expect(annualTarget).toHaveValue("0.00");
+  await buffer.fill("35");
+  const baseline = await (
+    await page.request.get(
+      `/api/spending-plan?month=${january}&currency=${currency}`,
+    )
+  ).json();
+  const update = await page.request.post("/api/spending-plan", {
+    headers,
+    data: {
+      month: january,
+      currency,
+      plan: { ...baseline.plan, investmentAnnual: 250000 },
+      revisions: baseline.revisions,
+    },
+  });
+  expect(update.ok()).toBe(true);
+  const save = page.getByRole("button", { name: "Save spending plan" });
+  await save.click();
+  await expect(
+    page.getByText(/The annual targets have changed since loading/),
+  ).toBeVisible();
+  await expect(buffer).toHaveValue("35");
+  await expect(save).toBeDisabled();
+  await page.getByRole("button", { name: "Reload latest plan" }).click();
+  await expect(annualTarget).toHaveValue("2500.00");
+  await buffer.fill("35");
+  await save.click();
+  await expect(
+    page.getByText(
+      "Plan saved. Overview estimates and goal progress are updated.",
+    ),
+  ).toBeVisible();
+  const plan = await (
+    await page.request.get(
+      `/api/spending-plan?month=${month}&currency=${currency}`,
+    )
+  ).json();
+  expect(plan.plan).toMatchObject({ buffer: 3500, investmentAnnual: 250000 });
 });
 
 test("one-off purchases stay in actual spending and stop contributing to daily pace", async ({

@@ -57,6 +57,14 @@ export const apiInputs = {
       month: z.string(),
       currency: currencyInput,
       plan: z.unknown(),
+      revisions: z.strictObject({
+        monthly: z
+          .hash("sha256")
+          .describe("Monthly revision from the plan read."),
+        annual: z
+          .hash("sha256")
+          .describe("Annual revision from the plan read."),
+      }),
     })
     .strict(),
   recurringDismiss: z

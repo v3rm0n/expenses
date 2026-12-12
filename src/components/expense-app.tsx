@@ -30,6 +30,7 @@ import {
   WalletCards,
   X,
 } from "lucide-react";
+import { DEFAULT_TIME_ZONE, monthInTimeZone } from "../lib/dates";
 import type { OperationalAlert } from "../lib/alerts";
 import {
   api,
@@ -55,12 +56,6 @@ import { ReviewView } from "./review";
 import { ConnectionsView, RulesView, SettingsView } from "./settings";
 import { AdvancedView } from "./bookkeeping";
 
-const currentMonth = () =>
-  new Intl.DateTimeFormat("sv-SE", {
-    timeZone: "Europe/Tallinn",
-    year: "numeric",
-    month: "2-digit",
-  }).format(new Date());
 const navigation = [
   { path: "/", label: "Overview", icon: LayoutDashboard },
   { path: "/transactions", label: "Transactions", icon: ArrowLeftRight },
@@ -94,7 +89,10 @@ export default function ExpenseApp() {
     [checking, setChecking] = useState(true),
     [needsSetup, setNeedsSetup] = useState(false);
   const [revision, setRevision] = useState(0),
-    [month, setMonth] = useState(currentMonth),
+    [selectedMonth, setMonth] = useState(() => {
+      const requested = search.get("month");
+      return requested && /^\d{4}-\d{2}$/.test(requested) ? requested : null;
+    }),
     [currency, setCurrency] = useState("EUR"),
     [mobile, setMobile] = useState(false),
     [toast, setToast] = useState("");
@@ -109,6 +107,16 @@ export default function ExpenseApp() {
     desktop.addEventListener("change", closeOnDesktop);
     return () => desktop.removeEventListener("change", closeOnDesktop);
   }, []);
+  const state = useData<AppState>(
+    authenticated ? "state" : null,
+    revision,
+    30000,
+  );
+  const timeZone = state.data?.timeZone;
+  useEffect(() => {
+    if (timeZone) setMonth((value) => value ?? monthInTimeZone(timeZone));
+  }, [timeZone]);
+  const month = selectedMonth ?? monthInTimeZone(timeZone ?? DEFAULT_TIME_ZONE);
   const refresh = () => setRevision((value) => value + 1),
     navigate = (path: string) => {
       setMobile(false);
@@ -188,11 +196,6 @@ export default function ExpenseApp() {
     if (authenticated && ["/login", "/setup"].includes(pathname))
       router.replace("/");
   }, [authenticated, pathname, router]);
-  const state = useData<AppState>(
-    authenticated ? "state" : null,
-    revision,
-    30000,
-  );
   if (checking)
     return (
       <div className="boot">

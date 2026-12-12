@@ -147,13 +147,13 @@ const operations = [
   read(
     "get_spending_plan",
     "spending-plan",
-    "Get the editable spending plan for a month and currency.",
+    "Get the editable spending plan and both revisions for a month and currency.",
     planPeriod,
   ),
   write(
     "save_spending_plan",
     "spending-plan",
-    "Save the full plan for a month and currency. Start with get_spending_plan. Plan amounts use integer minor units.",
+    "Save the full plan for a month and currency using both revisions from get_spending_plan. If the save returns status 409, keep your draft, fetch the current plan, and reconcile before retrying. Plan amounts use integer minor units.",
     apiInputs.spendingPlan.extend({ plan: spendingPlanSchema }),
   ),
   read(

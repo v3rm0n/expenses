@@ -27,6 +27,15 @@ export type SpendingPlan = {
   bills: SpendingPlanBill[];
 };
 
+export type SpendingPlanRevisions = { monthly: string; annual: string };
+export type SpendingPlanSnapshot = {
+  plan: SpendingPlan;
+  revisions: SpendingPlanRevisions;
+  saved: boolean;
+  inheritedFrom: string | null;
+  cashUpdatedAt: string | null;
+};
+
 export const emptyPlan = (): SpendingPlan => ({
   income: null,
   spendingLimit: null,
@@ -359,15 +368,13 @@ export function syncedCashBalance(
   return found ? total : null;
 }
 
-export type FinancialOverview = PlanningInputs & {
-  cashUpdatedAt: string | null;
-  cashBalanceSource?: "manual" | "bank" | null;
-  inheritedFrom?: string | null;
-  saved: boolean;
-  billMatches: BillMatchResult[];
-  trend: MonthlyTotals[];
-  comparison: { spending: number; months: number } | null;
-  uncategorized: { count: number; amount: number };
-  unallocatedCash: number;
-  outlook: ReturnType<typeof spendingOutlook>;
-};
+export type FinancialOverview = PlanningInputs &
+  SpendingPlanSnapshot & {
+    cashBalanceSource?: "manual" | "bank" | null;
+    billMatches: BillMatchResult[];
+    trend: MonthlyTotals[];
+    comparison: { spending: number; months: number } | null;
+    uncategorized: { count: number; amount: number };
+    unallocatedCash: number;
+    outlook: ReturnType<typeof spendingOutlook>;
+  };

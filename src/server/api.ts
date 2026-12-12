@@ -12,6 +12,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { readFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
+import { monthInTimeZone } from "../lib/dates";
 import { config } from "./config";
 import { setReceiptRequirements } from "./receipt-requirements";
 import {
@@ -238,36 +239,32 @@ function dispatchApi(
       ["financial-overview", "spending-plan"].includes(route) &&
       method === "GET"
     ) {
+      const now = new Date();
       const month =
-        params.get("month") ||
-        new Intl.DateTimeFormat("sv-SE", {
-          timeZone: config.timeZone,
-          year: "numeric",
-          month: "2-digit",
-        }).format(new Date());
+        params.get("month") || monthInTimeZone(config.timeZone, now);
       const currency = currencyInput.parse(params.get("currency") || "EUR");
       return json(
         await (route === "financial-overview"
-          ? financialOverview(month, currency)
+          ? financialOverview(month, currency, now)
           : loadSpendingPlan(month, currency)),
       );
     }
     if (route === "spending-plan" && method === "POST") {
       const input = apiInputs.spendingPlan.parse(await request.json());
       return json(
-        await saveSpendingPlan(input.month, input.currency, input.plan),
+        await saveSpendingPlan(
+          input.month,
+          input.currency,
+          input.plan,
+          input.revisions,
+        ),
       );
     }
     if (route === "recurring" && method === "GET") {
-      const month =
-        params.get("month") ||
-        new Intl.DateTimeFormat("sv-SE", {
-          timeZone: config.timeZone,
-          year: "numeric",
-          month: "2-digit",
-        }).format(new Date());
       const currency = currencyInput.parse(params.get("currency") || "EUR");
-      return json(await recurringCharges(currency, month));
+      return json(
+        await recurringCharges(currency, params.get("month") || undefined),
+      );
     }
     if (route === "recurring/dismiss" && method === "POST") {
       const input = apiInputs.recurringDismiss.parse(await request.json());
@@ -403,13 +400,9 @@ function dispatchApi(
       return json(account);
     }
     if (["overview", "spending-analysis"].includes(route) && method === "GET") {
+      const now = new Date();
       const month =
-          params.get("month") ||
-          new Intl.DateTimeFormat("sv-SE", {
-            timeZone: config.timeZone,
-            year: "numeric",
-            month: "2-digit",
-          }).format(new Date()),
+          params.get("month") || monthInTimeZone(config.timeZone, now),
         currency = currencyInput.parse(params.get("currency") || "EUR");
       if (route === "overview")
         return json(
@@ -417,6 +410,7 @@ function dispatchApi(
             month,
             currency,
             params.has("months") ? Number(params.get("months")) : 1,
+            now,
           ),
         );
       const fromParam = params.get("from"),

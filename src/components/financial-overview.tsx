@@ -575,7 +575,7 @@ export function FinancialOverviewView({
                 {data.cashBalanceSource === "bank"
                   ? "Using synced bank balances. "
                   : data.cashUpdatedAt
-                    ? `Cash balance entered ${dateTime(data.cashUpdatedAt)}. `
+                    ? `Cash balance entered ${dateTime(data.cashUpdatedAt, ctx.state.timeZone)}. `
                     : ""}
                 This check excludes income not yet received and contributions
                 without a due date.
@@ -685,7 +685,7 @@ export function FinancialOverviewView({
       <p className={`planning-footnote ${stale ? "negative" : ""}`}>
         {bankAccounts.length
           ? syncs.length
-            ? `Oldest account sync: ${dateTime(syncs[0])}. ${stale ? "Some accounts are missing a recent sync. Refresh Connections before relying on estimates. " : ""}`
+            ? `Oldest account sync: ${dateTime(syncs[0], ctx.state.timeZone)}. ${stale ? "Some accounts are missing a recent sync. Refresh Connections before relying on estimates. " : ""}`
             : "Bank accounts have not been synced. "
           : "Based on manual entries. "}
         Forecasts extend everyday spending only. Fixed and occasional

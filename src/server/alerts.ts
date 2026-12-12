@@ -1,3 +1,4 @@
+import { monthInTimeZone } from "../lib/dates";
 import {
   DEFAULT_ALERT_CATEGORIES,
   DEFAULT_BUDGET_THRESHOLD_PERCENT,
@@ -205,16 +206,8 @@ export async function saveAlertConfig(input: {
   return toSummary(next);
 }
 
-function currentMonthString(): string {
-  return new Intl.DateTimeFormat("sv-SE", {
-    timeZone: config.timeZone,
-    year: "numeric",
-    month: "2-digit",
-  }).format(new Date());
-}
-
 async function currentMonthBudgetUsage(): Promise<BudgetUsageItem[]> {
-  const month = currentMonthString();
+  const month = monthInTimeZone(config.timeZone);
   const { from, to } = dateWindow(month);
 
   const planKeys = await query<{ key: string }>(

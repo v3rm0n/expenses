@@ -14,6 +14,14 @@ export function updateQuery(
   }
   window.history.replaceState(null, "", `${url.pathname}${url.search}`);
 }
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    public readonly status: number,
+  ) {
+    super(message);
+  }
+}
 export async function api<T = unknown>(
   path: string,
   body?: unknown,
@@ -45,9 +53,10 @@ export async function api<T = unknown>(
   if (!response.ok) {
     if (response.status === 401 && !path.startsWith("auth/"))
       window.dispatchEvent(new Event("expenses:unauthorized"));
-    throw new Error(
+    throw new ApiError(
       (typeof data?.error === "string" && data.error) ||
         "Something went wrong. Please retry.",
+      response.status,
     );
   }
   if (data === null) throw new Error("Unexpected response from the server.");
@@ -307,6 +316,7 @@ export type AppState = {
   review: { transactions: number; receipts: number; emails: number };
   alerts: OperationalAlert[];
   appUrl: string;
+  timeZone: string;
 };
 export type AppContext = {
   showPercentages?: boolean;

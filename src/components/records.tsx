@@ -3,6 +3,7 @@ import { ReceiptCoverage } from "./financial-overview";
 import { useDialogFocus } from "../hooks/use-dialog-focus";
 import { useReviewShortcuts } from "../hooks/use-review-shortcuts";
 import { ReviewShortcuts } from "./review-shortcuts";
+import { dateInTimeZone } from "../lib/dates";
 import { ISODateInput } from "./iso-date-input";
 import { TransactionJournal } from "./accounting";
 import { useEffect, useRef, useState, type FormEvent } from "react";
@@ -519,11 +520,7 @@ function CashModal({
 }) {
   const [merchant, setMerchant] = useState(""),
     [amount, setAmount] = useState(""),
-    [date, setDate] = useState(
-      new Intl.DateTimeFormat("sv-SE", { timeZone: "Europe/Tallinn" }).format(
-        new Date(),
-      ),
-    ),
+    [date, setDate] = useState(() => dateInTimeZone(ctx.state.timeZone)),
     [currency, setCurrency] = useState(ctx.currency),
     [category, setCategory] = useState("uncategorized"),
     [kind, setKind] = useState("expense"),
@@ -2570,7 +2567,8 @@ export function ReceiptDetailView({
                 Delete receipt
               </button>
               <small className="muted">
-                Imported {dateTime(data.created_at)} · {data.source}
+                Imported {dateTime(data.created_at, ctx.state.timeZone)} ·{" "}
+                {data.source}
               </small>
             </div>
           </section>

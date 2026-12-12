@@ -5,6 +5,7 @@ import { pool, query, transaction, type DB } from "./db";
 import { decrypt, digest, encrypt, secretToken } from "./crypto";
 import { AppError, publicError } from "./errors";
 import type { Bank, BankTransaction } from "../lib/types";
+import { dateInTimeZone } from "../lib/dates";
 import { parseMoney, validDate } from "../lib/money";
 import { transactionKind, normalize } from "../lib/classification";
 import { applyAllocations, autoMatchReceipt, linkReceipt } from "./ledger";
@@ -677,21 +678,17 @@ async function syncAccount(
   psuHeaders: Record<string, string>,
 ) {
   const startDate = await importStartDate(db);
-  const base = new URLSearchParams(
-    account.last_sync_at
-      ? {
-          date_from: new Date(
-            new Date(account.last_sync_at).valueOf() - 14 * 86400000,
-          )
-            .toISOString()
-            .slice(0, 10),
-          date_to: new Intl.DateTimeFormat("sv-SE", {
-            timeZone: config.timeZone,
-          }).format(new Date()),
-          strategy: "default",
-        }
-      : { strategy: "default" },
-  );
+  const base = new URLSearchParams({ strategy: "default" });
+  if (account.last_sync_at) {
+    const lastSync = dateInTimeZone(
+      config.timeZone,
+      new Date(account.last_sync_at),
+    );
+    const from = new Date(`${lastSync}T12:00:00Z`);
+    from.setUTCDate(from.getUTCDate() - 14);
+    base.set("date_from", from.toISOString().slice(0, 10));
+    base.set("date_to", dateInTimeZone(config.timeZone));
+  }
   if (!base.get("date_from") || base.get("date_from")! < startDate)
     base.set("date_from", startDate);
   let cursor: string | null = null,

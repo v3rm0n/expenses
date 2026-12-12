@@ -1,3 +1,4 @@
+import { dateInTimeZone } from "../lib/dates";
 import { normalize } from "../lib/classification";
 import {
   detectRecurringCharges,
@@ -9,7 +10,7 @@ import { transactionVisible } from "./account-visibility";
 import { config } from "./config";
 import { query, transaction } from "./db";
 import { AppError } from "./errors";
-import { dateWindow } from "./reporting";
+import { dateWindow, pendingTransactionDate } from "./reporting";
 
 const DISMISSED_KEY = "recurring:dismissed";
 
@@ -64,9 +65,7 @@ export async function recurringCharges(
   currency: string,
   month?: string,
 ): Promise<RecurringOverview> {
-  const today = new Intl.DateTimeFormat("sv-SE", {
-    timeZone: config.timeZone,
-  }).format(new Date());
+  const today = dateInTimeZone(config.timeZone);
   const targetMonth = month || today.slice(0, 7);
   const { to } = dateWindow(targetMonth);
   const lookbackStart = new Date(`${to}T12:00:00Z`);
@@ -207,16 +206,16 @@ export async function monthBillMatchTransactions(
             t.currency,
             t.kind,
             t.status,
-            coalesce(t.booked_at, t.value_at, t.created_at::date)::text AS date
+            ${pendingTransactionDate}::text AS date
            FROM transactions t
            WHERE t.status = 'PDNG'
              AND t.kind = 'expense'
              AND t.amount < 0
              AND t.currency = $1
              AND ${transactionVisible}
-             AND coalesce(t.booked_at, t.value_at, t.created_at::date) >= $2::date - 30
-           ORDER BY coalesce(t.booked_at, t.value_at, t.created_at::date) ASC, t.id ASC`,
-          [currency, today],
+             AND ${pendingTransactionDate} >= $2::date - 30
+           ORDER BY ${pendingTransactionDate} ASC, t.id ASC`,
+          [currency, today, config.timeZone],
         )
       : Promise.resolve([]),
   ]);

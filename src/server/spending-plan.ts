@@ -1,3 +1,4 @@
+import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
 import {
   emptyPlan,
@@ -6,14 +7,22 @@ import {
   monthTiming,
   type AccountBalanceSnapshot,
   type SpendingPlan,
+  type SpendingPlanRevisions,
+  type SpendingPlanSnapshot,
   type FinancialOverview,
   type PlanCategory,
 } from "../lib/spending-plan";
+import { dateInTimeZone } from "../lib/dates";
 import { validDate } from "../lib/money";
 import { matchBillsToTransactions } from "../lib/recurring";
-import { query, transaction } from "./db";
+import { pool, query, transaction, type DB } from "./db";
 import { config } from "./config";
-import { contributionTotals, dateWindow, monthlyTrend } from "./reporting";
+import {
+  contributionTotals,
+  dateWindow,
+  monthlyTrend,
+  pendingTransactionDate,
+} from "./reporting";
 import { AppError } from "./errors";
 import { journalVisible, transactionVisible } from "./account-visibility";
 import { monthBillMatchTransactions } from "./recurring";
@@ -107,23 +116,45 @@ export const spendingPlanSchema = z
       });
   });
 
-export async function loadSpendingPlan(month: string, currency: string) {
+type PlanSetting = {
+  key: string;
+  payload: string;
+  value: {
+    plan?: Partial<SpendingPlan>;
+    cashUpdatedAt?: string | null;
+    investmentAnnual?: number;
+    pensionAnnual?: number;
+  };
+};
+
+function planRevision(key: string, setting?: PlanSetting) {
+  return createHash("sha256")
+    .update(JSON.stringify([key, setting?.key, setting?.payload]))
+    .digest("hex");
+}
+
+export async function loadSpendingPlan(
+  month: string,
+  currency: string,
+  db: DB = pool,
+): Promise<SpendingPlanSnapshot> {
   dateWindow(month);
-  const currentKey = `spending-plan:${currency}:${month}`;
   const prefix = `spending-plan:${currency}:`;
-  const [rows, previousRows] = await Promise.all([
-    query("SELECT key,value,updated_at FROM settings WHERE key IN ($1,$2)", [
-      currentKey,
-      `annual-goals:${currency}:${month.slice(0, 4)}`,
-    ]),
-    query<{ key: string; value: { plan?: Partial<SpendingPlan> } }>(
-      "SELECT key,value FROM settings WHERE key LIKE $1 AND key < $2 ORDER BY key DESC LIMIT 1",
-      [`${prefix}%`, currentKey],
-    ),
-  ]);
-  const monthly = rows.find((row) => row.key.startsWith("spending-plan:"));
-  const annual = rows.find((row) => row.key.startsWith("annual-goals:"));
-  const inherited = !monthly ? previousRows[0] : undefined;
+  const currentKey = prefix + month;
+  const annualKey = `annual-goals:${currency}:${month.slice(0, 4)}`;
+  // Read the chosen month (or its predecessor) and the annual targets in one snapshot.
+  const rows = await query<PlanSetting>(
+    `SELECT key,value,value::text AS payload FROM settings WHERE key=$3
+     UNION ALL
+     (SELECT key,value,value::text AS payload FROM settings
+      WHERE key LIKE $1 AND key <= $2 ORDER BY key DESC LIMIT 1)`,
+    [`${prefix}%`, currentKey, annualKey],
+    db,
+  );
+  const source = rows.find((row) => row.key.startsWith(prefix));
+  const monthly = source?.key === currentKey ? source : undefined;
+  const annual = rows.find((row) => row.key === annualKey);
+  const inherited = monthly ? undefined : source;
   const inheritedPlan = inherited?.value?.plan
     ? {
         ...inherited.value.plan,
@@ -138,10 +169,16 @@ export async function loadSpendingPlan(month: string, currency: string) {
   const plan: SpendingPlan = {
     ...emptyPlan(),
     ...(monthly ? monthly.value.plan : inheritedPlan),
-    ...annual?.value,
   };
+  plan.investmentAnnual =
+    annual?.value.investmentAnnual ?? plan.investmentAnnual;
+  plan.pensionAnnual = annual?.value.pensionAnnual ?? plan.pensionAnnual;
   return {
     plan,
+    revisions: {
+      monthly: planRevision(currentKey, source),
+      annual: planRevision(annualKey, annual),
+    },
     saved: Boolean(monthly),
     inheritedFrom: inherited ? inherited.key.slice(prefix.length) : null,
     cashUpdatedAt: monthly?.value.cashUpdatedAt ?? null,
@@ -152,6 +189,7 @@ export async function saveSpendingPlan(
   month: string,
   currency: string,
   input: unknown,
+  revisions: SpendingPlanRevisions,
 ) {
   dateWindow(month);
   const plan = spendingPlanSchema.parse(input);
@@ -170,42 +208,77 @@ export async function saveSpendingPlan(
       throw new AppError("Choose existing spending categories.");
   }
   return transaction(async (db) => {
-    const key = `spending-plan:${currency}:${month}`;
-    await db.query("SELECT pg_advisory_xact_lock(hashtext($1))", [key]);
-    const [previous] = await query(
-      "SELECT value FROM settings WHERE key=$1",
-      [key],
-      db,
-    );
+    // A write can change the source of any later inherited month, even across years.
+    await db.query("SELECT pg_advisory_xact_lock(hashtext($1))", [
+      `spending-plan:${currency}`,
+    ]);
+    const current = await loadSpendingPlan(month, currency, db);
+    const monthlyChanged = revisions.monthly !== current.revisions.monthly;
+    const annualChanged = revisions.annual !== current.revisions.annual;
+    if (monthlyChanged || annualChanged) {
+      const field =
+        monthlyChanged && annualChanged
+          ? "The monthly plan and annual targets have"
+          : monthlyChanged
+            ? "The monthly plan has"
+            : "The annual targets have";
+      throw new AppError(
+        `${field} changed since loading. Reload the latest plan before saving again.`,
+        409,
+      );
+    }
+
     const cashUpdatedAt =
       plan.cashBalance === null
         ? null
-        : previous?.value.plan.cashBalance === plan.cashBalance
-          ? previous.value.cashUpdatedAt
+        : current.plan.cashBalance === plan.cashBalance && current.cashUpdatedAt
+          ? current.cashUpdatedAt
           : new Date().toISOString();
     const { investmentAnnual, pensionAnnual, ...monthly } = plan;
-    for (const [settingKey, value] of [
-      [key, { plan: monthly, cashUpdatedAt }],
+    await db.query(
+      `INSERT INTO settings(key,value) VALUES($1,$2)
+       ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=now()
+       WHERE settings.value - 'revision' IS DISTINCT FROM excluded.value - 'revision'`,
       [
-        `annual-goals:${currency}:${month.slice(0, 4)}`,
-        { investmentAnnual, pensionAnnual },
+        `spending-plan:${currency}:${month}`,
+        JSON.stringify({
+          plan: monthly,
+          cashUpdatedAt,
+          revision: randomUUID(),
+        }),
       ],
-    ] as const)
+    );
+    const annualKey = `annual-goals:${currency}:${month.slice(0, 4)}`;
+    const annualTargets =
+      current.revisions.annual === planRevision(annualKey)
+        ? emptyPlan()
+        : current.plan;
+    if (
+      investmentAnnual !== annualTargets.investmentAnnual ||
+      pensionAnnual !== annualTargets.pensionAnnual
+    ) {
       await db.query(
         "INSERT INTO settings(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=now()",
-        [settingKey, JSON.stringify(value)],
+        [
+          annualKey,
+          JSON.stringify({
+            investmentAnnual,
+            pensionAnnual,
+            revision: randomUUID(),
+          }),
+        ],
       );
-    return { plan, saved: true, cashUpdatedAt };
+    }
+    return loadSpendingPlan(month, currency, db);
   });
 }
 
 export async function financialOverview(
   month: string,
   currency: string,
+  now = new Date(),
 ): Promise<FinancialOverview> {
-  const today = new Intl.DateTimeFormat("sv-SE", {
-    timeZone: config.timeZone,
-  }).format(new Date());
+  const today = dateInTimeZone(config.timeZone, now);
   const { from, to } = dateWindow(month);
   const timing = monthTiming(month, today);
   const priorFrom = new Date(`${from}T12:00:00Z`);
@@ -269,8 +342,8 @@ export async function financialOverview(
       outgoing: number;
       count: number;
     }>(
-      `SELECT coalesce(sum(-amount) FILTER(WHERE kind='expense' AND amount<0),0)::bigint AS spending,coalesce(sum(-amount) FILTER(WHERE kind='investment' AND amount<0),0)::bigint AS investment,coalesce(sum(-amount) FILTER(WHERE kind='pension' AND amount<0),0)::bigint AS pension,coalesce(sum(-amount) FILTER(WHERE amount<0 AND kind NOT IN ('transfer','cash_movement')),0)::bigint AS outgoing,count(*)::int AS count FROM transactions t WHERE status='PDNG' AND currency=$1 AND ${transactionVisible} AND coalesce(t.booked_at,t.value_at,t.created_at::date) >= $2::date - 30`,
-      [currency, today],
+      `SELECT coalesce(sum(-amount) FILTER(WHERE kind='expense' AND amount<0),0)::bigint AS spending,coalesce(sum(-amount) FILTER(WHERE kind='investment' AND amount<0),0)::bigint AS investment,coalesce(sum(-amount) FILTER(WHERE kind='pension' AND amount<0),0)::bigint AS pension,coalesce(sum(-amount) FILTER(WHERE amount<0 AND kind NOT IN ('transfer','cash_movement')),0)::bigint AS outgoing,count(*)::int AS count FROM transactions t WHERE status='PDNG' AND currency=$1 AND ${transactionVisible} AND ${pendingTransactionDate} >= $2::date - 30`,
+      [currency, today, config.timeZone],
     ),
     query<{ spending: number }>(
       `SELECT coalesce(sum(-amount) FILTER(WHERE kind IN ('expense','refund')),0)::bigint AS spending FROM ledger_transactions WHERE status='BOOK' AND currency=$1 AND booked_at >= $2 AND booked_at < $3 AND extract(day FROM booked_at)<=$4 GROUP BY date_trunc('month',booked_at)`,

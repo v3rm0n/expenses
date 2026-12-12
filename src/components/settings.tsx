@@ -258,7 +258,9 @@ export function ConnectionsView({ context: ctx }: { context: AppContext }) {
                   <div className="connection-facts">
                     <div>
                       <span>Last successful sync</span>
-                      <strong>{dateTime(connection.last_sync_at)}</strong>
+                      <strong>
+                        {dateTime(connection.last_sync_at, ctx.state.timeZone)}
+                      </strong>
                     </div>
                     <div>
                       <span>Consent expires</span>
@@ -917,11 +919,11 @@ export function SettingsView({ context: ctx }: { context: AppContext }) {
             </div>
             <div>
               <span>Timezone</span>
-              <strong>Europe/Tallinn</strong>
+              <strong>{ctx.state.timeZone}</strong>
             </div>
             <div>
               <span>Last worker heartbeat</span>
-              <strong>{dateTime(s.workerAt)}</strong>
+              <strong>{dateTime(s.workerAt, ctx.state.timeZone)}</strong>
             </div>
             <div>
               <span>Banking credentials</span>
@@ -1136,7 +1138,7 @@ export function SettingsView({ context: ctx }: { context: AppContext }) {
                         <small className="danger-text">{email.error}</small>
                       )}
                     </td>
-                    <td>{dateTime(email.received_at)}</td>
+                    <td>{dateTime(email.received_at, ctx.state.timeZone)}</td>
                     <td>
                       <Badge
                         variant={
@@ -1258,7 +1260,7 @@ export function SettingsView({ context: ctx }: { context: AppContext }) {
             <tbody>
               {imports.data?.map((run) => (
                 <tr key={run.id}>
-                  <td>{dateTime(run.started_at)}</td>
+                  <td>{dateTime(run.started_at, ctx.state.timeZone)}</td>
                   <td className="capitalize">{run.type}</td>
                   <td>
                     <Badge
@@ -1404,7 +1406,7 @@ function LidlForm({
           </>
         )}
         <span className="muted small">
-          Last import: {dateTime(connection?.lastSyncAt)}
+          Last import: {dateTime(connection?.lastSyncAt, ctx.state.timeZone)}
         </span>
       </div>
       <p className="muted small">
@@ -1852,7 +1854,9 @@ function AlertsSettingsPanel({ context: ctx }: { context: AppContext }) {
           </div>
           <p className="muted small">
             Last notification sent:{" "}
-            {cfg?.lastDispatchedAt ? dateTime(cfg.lastDispatchedAt) : "Never"}
+            {cfg?.lastDispatchedAt
+              ? dateTime(cfg.lastDispatchedAt, ctx.state.timeZone)
+              : "Never"}
           </p>
         </form>
       )}
@@ -1933,7 +1937,9 @@ function BackupSchedulePanel({ context: ctx }: { context: AppContext }) {
             <div>
               <span>Last backup</span>
               <strong>
-                {data?.lastBackupAt ? dateTime(data.lastBackupAt) : "Never"}
+                {data?.lastBackupAt
+                  ? dateTime(data.lastBackupAt, ctx.state.timeZone)
+                  : "Never"}
               </strong>
             </div>
             <div>

@@ -1,4 +1,6 @@
 import { query, type DB, pool } from "./db";
+import { dateInTimeZone } from "../lib/dates";
+import { config } from "./config";
 import { validDate, parseMoney } from "../lib/money";
 import { AppError } from "./errors";
 import {
@@ -35,7 +37,17 @@ export function periodWindow(month: string, months: number) {
   start.setUTCMonth(start.getUTCMonth() - (months - 1));
   return { from: start.toISOString().slice(0, 10), to };
 }
-export async function overview(month: string, currency: string, months = 1) {
+// Booked and value dates are already calendar dates. Only the fallback is an instant.
+export const pendingTransactionDate =
+  "coalesce(t.booked_at,t.value_at,(t.created_at AT TIME ZONE $3::text)::date)";
+
+export async function overview(
+  month: string,
+  currency: string,
+  months = 1,
+  now = new Date(),
+) {
+  const today = dateInTimeZone(config.timeZone, now);
   const { from, to } = periodWindow(month, months);
   const [totals] = await query<{
     transactions: number;
@@ -87,8 +99,8 @@ export async function overview(month: string, currency: string, months = 1) {
     }),
   );
   const [pending] = await query(
-    `SELECT count(*)::int AS count,coalesce(sum(-amount) FILTER(WHERE amount<0),0)::bigint AS amount FROM transactions t WHERE status='PDNG' AND currency=$1 AND ${transactionVisible} AND coalesce(t.booked_at,t.value_at,t.created_at::date) >= current_date - 30`,
-    [currency],
+    `SELECT count(*)::int AS count,coalesce(sum(-amount) FILTER(WHERE amount<0),0)::bigint AS amount FROM transactions t WHERE status='PDNG' AND currency=$1 AND ${transactionVisible} AND ${pendingTransactionDate} >= $2::date - 30`,
+    [currency, today, config.timeZone],
   );
   const [cash] = await query(
     `SELECT coalesce(sum(p.amount),0)::bigint AS amount FROM journal_postings p
@@ -512,7 +524,7 @@ export async function receiptDetail(
           `SELECT t.id,t.merchant,t.description,t.status,t.booked_at,t.amount,t.currency,COALESCE(NULLIF(a.nickname,''),a.name) AS account_name,
     abs(t.amount)-coalesce((SELECT sum(p.amount)::bigint FROM receipt_payments p WHERE p.transaction_id=t.id),0) AS available_amount
     FROM transactions t JOIN accounts a ON a.id=t.account_id WHERE NOT a.ignored AND t.status IN ('BOOK','PDNG') AND t.currency=$1 AND t.kind=$2
-    AND coalesce(t.booked_at,t.value_at,t.created_at::date) BETWEEN $3::date-1 AND $3::date+7 AND NOT EXISTS(SELECT 1 FROM receipt_payments p WHERE p.receipt_id=$4 AND p.transaction_id=t.id)
+    AND coalesce(t.booked_at,t.value_at,(t.created_at AT TIME ZONE $7::text)::date) BETWEEN $3::date-1 AND $3::date+7 AND NOT EXISTS(SELECT 1 FROM receipt_payments p WHERE p.receipt_id=$4 AND p.transaction_id=t.id)
     AND abs(t.amount)>coalesce((SELECT sum(p.amount)::bigint FROM receipt_payments p WHERE p.transaction_id=t.id),0)
     ORDER BY CASE WHEN t.id=$6::uuid THEN 0 ELSE 1 END,abs(abs(t.amount)-abs($5::bigint)),CASE WHEN t.status='BOOK' THEN 0 ELSE 1 END,t.booked_at,t.id LIMIT 30`,
           [
@@ -522,6 +534,7 @@ export async function receiptDetail(
             id,
             receipt.total,
             preferredTransactionId,
+            config.timeZone,
           ],
         )
       : [];
@@ -558,9 +571,9 @@ export async function applicationState() {
     review,
     alerts,
     appUrl: configUrl(),
+    timeZone: config.timeZone,
   };
 }
-import { config } from "./config";
 import { getActiveAlerts } from "./alerts";
 function configUrl() {
   return config.appUrl;
