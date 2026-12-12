@@ -1,18 +1,120 @@
-name: Publish container image
+name: Checks and container image
 
 on:
+  pull_request:
   push:
     branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: read
-  packages: write
+
+env:
+  NEXT_TELEMETRY_DISABLED: "1"
 
 # Each push gets its own build; newer commits do not cancel queued builds.
 jobs:
+  checks:
+    name: Format, types, unit tests and build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24
+          cache: npm
+
+      - run: npm ci
+      - run: npm run format:check
+      - run: npx --no-install next typegen
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+
+  regression:
+    name: ${{ matrix.suite }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [Accounting and integration tests, Browser tests]
+    env:
+      COMPOSE_PROJECT_NAME: expenses-ci
+      DATABASE_URL: postgresql://expenses:expenses-ci-postgres-password@127.0.0.1:54329/expenses
+      POSTGRES_PASSWORD: expenses-ci-postgres-password
+      ENCRYPTION_KEY: 782df60bea8e953fe4e1f4d0c0a184f8889d260cdad52276fa060b29bc2d3b18
+      OWNER_SETUP_TOKEN: expenses-ci-owner-setup-token-only
+      INBOUND_EMAIL_TOKEN: expenses-ci-inbound-email-token-only
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24
+          cache: npm
+
+      - run: npm ci
+
+      - name: Start disposable PostgreSQL 17
+        run: |
+          touch .env.local
+          docker compose --env-file .env.local up -d --wait db
+
+      - name: Install PostgreSQL 17 client and OCR fonts
+        if: matrix.suite == 'Accounting and integration tests'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends postgresql-client-17 fonts-dejavu-core
+          echo "/usr/lib/postgresql/17/bin" >> "$GITHUB_PATH"
+
+      - name: Run accounting and integration tests
+        if: matrix.suite == 'Accounting and integration tests'
+        run: |
+          npm run test:accounting
+          npm run test:integration
+
+      - name: Install Chromium and system dependencies
+        if: matrix.suite == 'Browser tests'
+        run: npx --no-install playwright install --with-deps chromium
+
+      - name: Run browser tests
+        if: matrix.suite == 'Browser tests'
+        run: npm run test:e2e -- --reporter=line,html
+        env:
+          PLAYWRIGHT_HTML_OPEN: never
+
+      - name: Upload browser failure diagnostics
+        if: failure() && matrix.suite == 'Browser tests'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: playwright-failure
+          path: |
+            playwright-report/
+            test-results/
+          retention-days: 7
+
+      - name: Stop disposable PostgreSQL
+        if: always()
+        run: docker compose --env-file .env.local down --volumes
+
   build:
     name: Build ${{ matrix.arch }}
+    needs: [checks, regression]
+    if: github.event_name != 'pull_request'
+    permissions:
+      contents: read
+      packages: write
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     strategy:
@@ -80,6 +182,9 @@ jobs:
   publish:
     name: Publish multi-platform tags
     needs: build
+    permissions:
+      contents: read
+      packages: write
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
