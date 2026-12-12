@@ -3,6 +3,19 @@ import { validDate } from "../lib/money";
 import { AppError } from "./errors";
 import { transactionVisible } from "./account-visibility";
 
+// Keep historical conflicts visible even when receipt coverage review is off.
+export const paymentDirectionConflict = `(
+  (t.kind='expense' AND t.amount>0)
+  OR (t.kind IN ('income','refund') AND t.amount<0)
+  OR EXISTS(
+    SELECT 1 FROM receipt_payments p JOIN receipts r ON r.id=p.receipt_id
+    WHERE p.transaction_id=t.id AND r.total<>0 AND (
+      r.currency<>t.currency OR sign(r.total)=sign(t.amount)
+      OR t.kind<>CASE WHEN r.total>0 THEN 'expense' ELSE 'refund' END
+    )
+  )
+)`;
+
 export function transactionNeedsReviewSql(requireReceipts = true) {
   const receiptClause = requireReceipts
     ? `OR (NOT t.receipt_not_required AND (
@@ -11,7 +24,8 @@ export function transactionNeedsReviewSql(requireReceipts = true) {
     ))`
     : "";
   return `${transactionVisible} AND t.status='BOOK' AND (
-  (t.kind IN ('expense','refund') AND (
+  ${paymentDirectionConflict}
+  OR (t.kind IN ('expense','refund') AND (
     NOT EXISTS(SELECT 1 FROM allocations a WHERE a.transaction_id=t.id)
     OR EXISTS(SELECT 1 FROM allocations a WHERE a.transaction_id=t.id AND a.category_id='uncategorized' AND a.amount<>0)
     ${receiptClause}

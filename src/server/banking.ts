@@ -8,7 +8,13 @@ import type { Bank, BankTransaction } from "../lib/types";
 import { dateInTimeZone } from "../lib/dates";
 import { parseMoney, validDate } from "../lib/money";
 import { transactionKind, normalize } from "../lib/classification";
-import { applyAllocations, autoMatchReceipt, linkReceipt } from "./ledger";
+import {
+  applyAllocations,
+  autoMatchReceipt,
+  linkReceipt,
+  lockReceiptAllocations,
+  refreshReceiptAllocations,
+} from "./ledger";
 import { inheritReceiptRequirement } from "./merchant-history";
 import { enqueue } from "./queue";
 import { importStartDate, lockImportWindow } from "./import-window";
@@ -258,6 +264,7 @@ export async function importBankTransactions(
   if (db === pool)
     return transaction((tx) => importBankTransactions(accountId, records, tx));
   const startDate = await lockImportWindow(db);
+  await lockReceiptAllocations(db);
   const ownIbans = new Set(
     (
       await query(
@@ -456,7 +463,10 @@ async function settlePendingPayment(entryId: string, db: DB) {
     )
       return;
     const links = await query(
-      "SELECT * FROM receipt_payments WHERE transaction_id=$1",
+      `SELECT p.*,r.total,r.currency,r.status,
+         (SELECT sum(other.amount) FROM receipt_payments other WHERE other.receipt_id=r.id) <= abs(r.total) AS fits_receipt
+       FROM receipt_payments p
+       JOIN receipts r ON r.id=p.receipt_id WHERE p.transaction_id=$1`,
       [predecessor.id],
       db,
     );
@@ -469,7 +479,22 @@ async function settlePendingPayment(entryId: string, db: DB) {
       (sum, link) => sum + link.amount,
       0,
     );
-    if (linkedAmount <= Math.abs(amount)) {
+    const settledKind = entry.manual
+      ? entry.kind
+      : predecessor.manual
+        ? predecessor.kind
+        : null;
+    if (
+      linkedAmount <= Math.abs(amount) &&
+      links.every(
+        (link) =>
+          ["ready", "matched"].includes(link.status) &&
+          link.fits_receipt &&
+          link.currency === currency &&
+          Math.sign(link.total) === -Math.sign(amount) &&
+          (!settledKind || settledKind === (amount < 0 ? "expense" : "refund")),
+      )
+    ) {
       // An explicit choice on the pending payment wins over a value the
       // booked payment inherited from its merchant's history.
       const [explicit] = await query(
@@ -544,6 +569,7 @@ async function settlePendingPayment(entryId: string, db: DB) {
           link.amount + (existingLink?.amount || 0),
           link.automatic && (existingLink?.automatic ?? true),
           db,
+          true,
         );
       }
       await db.query(
@@ -744,6 +770,7 @@ async function syncAccount(
   let count = 0;
   await transaction(async (tx) => {
     const currentStart = await lockImportWindow(tx);
+    await lockReceiptAllocations(tx);
     // The complete history is the bank's current pending snapshot. Pending
     // payments it no longer lists have booked under another identity or were
     // released. Retire these before settlement so obsolete copies cannot make
@@ -779,6 +806,10 @@ async function syncAccount(
         `UPDATE receipts r SET status='ready' WHERE r.id=ANY($1::uuid[]) AND r.status='matched'
           AND NOT EXISTS(SELECT 1 FROM receipt_payments p WHERE p.receipt_id=r.id)`,
         [freed.map((row) => row.receipt_id)],
+      );
+      await refreshReceiptAllocations(
+        freed.map((row) => row.receipt_id),
+        tx,
       );
     }
     count = await importBankTransactions(account.id, records, tx);

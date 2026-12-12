@@ -1,5 +1,5 @@
 import type { DB } from "./db";
-import { query, pool } from "./db";
+import { query, pool, transaction } from "./db";
 import { transactionVisible } from "./account-visibility";
 import {
   matchingRule,
@@ -14,13 +14,76 @@ import { AppError } from "./errors";
 import { similarCategory } from "./similar-transactions";
 import { historicalMerchantCategory } from "./merchant-history";
 
+// Payment links can span multiple transactions and receipts. Take this lock
+// before their row locks so concurrent imports and edits rebuild a single
+// consistent set of allocations. Take the import-window lock first if needed.
+export async function lockReceiptAllocations(db: DB) {
+  await db.query("SELECT pg_advisory_xact_lock(4317006)");
+}
+
+export async function refreshReceiptAllocations(receiptIds: string[], db: DB) {
+  if (!receiptIds.length) return;
+  const entries = await query<{ transaction_id: string }>(
+    "SELECT DISTINCT transaction_id FROM receipt_payments WHERE receipt_id=ANY($1::uuid[]) ORDER BY transaction_id",
+    [receiptIds],
+    db,
+  );
+  for (const entry of entries) await applyAllocations(entry.transaction_id, db);
+}
+
+async function receiptShare(
+  receiptId: string,
+  id: string,
+  total: number,
+  db: DB,
+) {
+  const payments = await query<{ transaction_id: string; amount: number }>(
+    "SELECT transaction_id,amount FROM receipt_payments WHERE receipt_id=$1 ORDER BY transaction_id",
+    [receiptId],
+    db,
+  );
+  if (
+    payments.reduce((sum, payment) => sum + payment.amount, 0) > Math.abs(total)
+  )
+    return;
+  const categories = await query<{ category_id: string; amount: number }>(
+    `SELECT category_id,sum(amount)::bigint AS amount FROM receipt_items
+     WHERE receipt_id=$1 GROUP BY category_id ORDER BY min(position)`,
+    [receiptId],
+    db,
+  );
+  let remaining = categories.map((category) => category.amount);
+  if (
+    !categories.length ||
+    remaining.reduce((sum, amount) => sum + amount, 0) !== total
+  )
+    return;
+
+  // Apportion from the remaining signed category balances. UUID order keeps
+  // tie breaks independent of link order. An unpaid balance keeps its share,
+  // and a final payment receives the exact remaining cents in each category.
+  for (const payment of payments) {
+    const shares = prorate(remaining, Math.sign(total) * payment.amount);
+    if (payment.transaction_id === id)
+      return categories.map<Allocation>((category, index) => ({
+        categoryId: category.category_id,
+        amount: shares[index],
+        source: "receipt",
+      }));
+    remaining = remaining.map((amount, index) => amount - shares[index]);
+  }
+}
+
 export async function applyAllocations(
   id: string,
   db: DB = pool,
   force = false,
-) {
+): Promise<void> {
+  if (db === pool) return transaction((tx) => applyAllocations(id, tx, force));
+  await lockReceiptAllocations(db);
   const [entry] = await query(
-    "SELECT * FROM transactions WHERE id=$1 FOR UPDATE",
+    `SELECT t.*,a.source='cash' AND t.source_key LIKE 'receipt:%' AS receipt_cash
+     FROM transactions t JOIN accounts a ON a.id=t.account_id WHERE t.id=$1 FOR UPDATE OF t`,
     [id],
     db,
   );
@@ -40,6 +103,24 @@ export async function applyAllocations(
         db,
       )
     ).length > 0;
+  const links = await query<{
+    receipt_id: string;
+    total: number | null;
+    status: string;
+    currency: string;
+    amount: number;
+  }>(
+    `SELECT p.receipt_id,p.amount,r.total,r.status,r.currency FROM receipt_payments p
+     JOIN receipts r ON r.id=p.receipt_id WHERE p.transaction_id=$1 ORDER BY p.receipt_id`,
+    [id],
+    db,
+  );
+  const compatibleLinks = links.filter(
+    (link) =>
+      link.total &&
+      Math.sign(link.total) === -Math.sign(entry.amount) &&
+      link.currency === entry.currency,
+  );
   let kind = transactionKind(
     entry.amount < 0 ? "DBIT" : "CRDT",
     `${entry.merchant} ${entry.description}`,
@@ -52,20 +133,12 @@ export async function applyAllocations(
       : rule?.category_id === "pension"
         ? "pension"
         : null;
-  if (entry.amount < 0 && ruleKind) kind = ruleKind;
-  else if (rule && !ruleKind && contributionCategory(kind)) kind = "expense";
-  // A receipt-linked payment remains a purchase until its receipts are unlinked.
-  if (
-    contributionCategory(kind) &&
-    (
-      await query(
-        "SELECT 1 FROM receipt_payments WHERE transaction_id=$1",
-        [id],
-        db,
-      )
-    ).length
-  )
+  if (entry.receipt_cash || compatibleLinks.length)
     kind = entry.amount < 0 ? "expense" : "refund";
+  else if (entry.amount < 0) {
+    if (ruleKind) kind = ruleKind;
+    else if (rule && contributionCategory(kind)) kind = "expense";
+  }
   if (kind !== entry.kind)
     await db.query(
       "UPDATE transactions SET kind=$2,updated_at=now() WHERE id=$1",
@@ -79,7 +152,7 @@ export async function applyAllocations(
       {
         categoryId: capitalCategory,
         amount,
-        source: ruleKind ? "rule" : "merchant",
+        source: entry.amount < 0 && ruleKind === kind ? "rule" : "merchant",
       },
     ];
   } else if (amount) {
@@ -101,46 +174,36 @@ export async function applyAllocations(
       (!categoryRule?.created_at ||
         new Date(savedCategory.updated_at) >=
           new Date(categoryRule.created_at));
-    if (preferSaved)
+    const useReceiptSplit = entry.receipt_cash && compatibleLinks.length > 0;
+    if (!useReceiptSplit && preferSaved)
       allocations = [
         { categoryId: savedCategory.category_id, amount, source: "rule" },
       ];
-    else if (categoryRule)
+    else if (!useReceiptSplit && categoryRule)
       allocations = [
         { categoryId: categoryRule.category_id, amount, source: "rule" },
       ];
     else {
-      const links = await query(
-        `SELECT p.*,r.total,r.status FROM receipt_payments p JOIN receipts r ON r.id=p.receipt_id WHERE transaction_id=$1 ORDER BY p.created_at`,
-        [id],
-        db,
-      );
       let allocated = 0;
-      for (const link of links) {
-        if (!["ready", "matched"].includes(link.status)) continue;
-        const items = await query(
-          "SELECT * FROM receipt_items WHERE receipt_id=$1 ORDER BY position",
-          [link.receipt_id],
-          db,
-        );
-        if (
-          !items.length ||
-          items.reduce((sum, item) => sum + item.amount, 0) !== link.total
-        )
-          continue;
-        const signed = Math.sign(amount) * link.amount;
-        const shares = prorate(
-          items.map((item) => item.amount),
-          signed,
-        );
-        allocations.push(
-          ...items.map((item, i) => ({
-            categoryId: item.category_id,
-            amount: shares[i],
-            source: "receipt",
-          })),
-        );
-        allocated += signed;
+      // Bank revisions can leave stale links that exceed the revised amount.
+      // Keep those links visible for review without allocating invalid cents.
+      if (
+        compatibleLinks.reduce((sum, link) => sum + link.amount, 0) <=
+        Math.abs(amount)
+      ) {
+        for (const link of compatibleLinks) {
+          if (!link.total || !["ready", "matched"].includes(link.status))
+            continue;
+          const shares = await receiptShare(
+            link.receipt_id,
+            id,
+            link.total,
+            db,
+          );
+          if (!shares) continue;
+          allocations.push(...shares);
+          allocated += Math.sign(link.total) * link.amount;
+        }
       }
       const remainder = amount - allocated;
       if (remainder)
@@ -196,7 +259,12 @@ export async function replaceAllocations(
         [id, allocation.categoryId, allocation.amount, allocation.source],
       );
 }
-export async function autoMatchReceipt(receiptId: string, db: DB = pool) {
+export async function autoMatchReceipt(
+  receiptId: string,
+  db: DB = pool,
+): Promise<void> {
+  if (db === pool) return transaction((tx) => autoMatchReceipt(receiptId, tx));
+  await lockReceiptAllocations(db);
   const [receipt] = await query(
     "SELECT * FROM receipts WHERE id=$1 FOR UPDATE",
     [receiptId],
@@ -407,7 +475,9 @@ export async function linkReceipt(
   amount: number,
   automatic: boolean,
   db: DB,
+  settling = false,
 ) {
+  await lockReceiptAllocations(db);
   const [receipt] = await query(
     "SELECT * FROM receipts WHERE id=$1 FOR UPDATE",
     [receiptId],
@@ -428,7 +498,9 @@ export async function linkReceipt(
     !["BOOK", "PDNG"].includes(entry.status) ||
     (automatic && entry.status !== "BOOK") ||
     receipt.currency !== entry.currency ||
-    entry.kind !== (receipt.total > 0 ? "expense" : "refund")
+    Math.sign(entry.amount) !== -Math.sign(receipt.total) ||
+    (entry.kind !== (receipt.total > 0 ? "expense" : "refund") &&
+      (!settling || entry.manual))
   )
     throw new AppError(
       "Choose a booked or pending expense or refund with the same currency and direction.",
@@ -460,9 +532,11 @@ export async function linkReceipt(
     "UPDATE receipts SET status='matched',updated_at=now() WHERE id=$1",
     [receiptId],
   );
-  await applyAllocations(transactionId, db);
+  await refreshReceiptAllocations([receiptId], db);
 }
-export async function reclassify(db: DB = pool) {
+export async function reclassify(db: DB = pool): Promise<number> {
+  if (db === pool) return transaction((tx) => reclassify(tx));
+  await lockReceiptAllocations(db);
   const entries = await query(
     "SELECT id FROM transactions WHERE NOT manual",
     [],

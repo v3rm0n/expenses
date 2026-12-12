@@ -16,6 +16,7 @@ import { monthInTimeZone } from "../lib/dates";
 import { config } from "./config";
 import { setReceiptRequirements } from "./receipt-requirements";
 import {
+  paymentDirectionConflict,
   receiptReviewRequired,
   saveReceiptReviewRequired,
   transactionReviewQueue,
@@ -100,7 +101,9 @@ import {
   applyAllocations,
   autoMatchReceipt,
   linkReceipt,
+  lockReceiptAllocations,
   reclassify,
+  refreshReceiptAllocations,
   replaceAllocations,
 } from "./ledger";
 import { decimalMoney, parseMoney, validDate } from "../lib/money";
@@ -634,6 +637,7 @@ function dispatchApi(
       const id = uuid(segments[1]);
       if (method === "DELETE") {
         await transaction(async (db) => {
+          await lockReceiptAllocations(db);
           const [entry] = await query(
             "SELECT t.id,a.source FROM transactions t JOIN accounts a ON a.id=t.account_id WHERE t.id=$1 FOR UPDATE OF t",
             [id],
@@ -652,9 +656,13 @@ function dispatchApi(
           await db.query("DELETE FROM transactions WHERE id=$1", [id]);
           for (const link of links)
             await db.query(
-              "UPDATE receipts SET status=CASE WHEN EXISTS(SELECT 1 FROM receipt_payments WHERE receipt_id=$1) THEN 'matched' ELSE 'ready' END WHERE id=$1",
+              "UPDATE receipts SET status='ready' WHERE id=$1 AND status='matched' AND NOT EXISTS(SELECT 1 FROM receipt_payments WHERE receipt_id=$1)",
               [link.receipt_id],
             );
+          await refreshReceiptAllocations(
+            links.map((link) => link.receipt_id),
+            db,
+          );
           await db.query(
             "INSERT INTO corrections(entity,entity_id,change) VALUES('transaction',$1,'{\"deleted\":true}')",
             [id],
@@ -664,7 +672,9 @@ function dispatchApi(
       }
       if (method === "GET") {
         const [entry] = await query(
-          "SELECT t.*,COALESCE(NULLIF(a.nickname,''),a.name) AS account_name,a.source FROM transactions t JOIN accounts a ON a.id=t.account_id WHERE t.id=$1 AND NOT a.ignored",
+          `SELECT t.*,COALESCE(NULLIF(a.nickname,''),a.name) AS account_name,a.source,
+            ${paymentDirectionConflict} AS payment_direction_conflict
+           FROM transactions t JOIN accounts a ON a.id=t.account_id WHERE t.id=$1 AND NOT a.ignored`,
           [id],
         );
         if (!entry) throw new AppError("Transaction not found.", 404);
@@ -683,6 +693,7 @@ function dispatchApi(
         const count = await transaction(async (db) => {
           if (input.similarPattern !== undefined)
             await db.query("SELECT pg_advisory_xact_lock(4317004)");
+          await lockReceiptAllocations(db);
           const [entry] = await query<SimilarTransaction>(
             "SELECT * FROM transactions WHERE id=$1 FOR UPDATE",
             [id],
@@ -700,8 +711,10 @@ function dispatchApi(
             input.kind !== entry.kind &&
             (
               await query(
-                "SELECT 1 FROM receipt_payments WHERE transaction_id=$1",
-                [id],
+                `SELECT 1 FROM receipt_payments p JOIN receipts r ON r.id=p.receipt_id
+                 WHERE p.transaction_id=$1 AND (r.total IS NULL OR r.total=0 OR r.currency<>$2
+                   OR sign(r.total)=sign($3::bigint) OR $4<>CASE WHEN r.total>0 THEN 'expense' ELSE 'refund' END)`,
+                [id, entry.currency, entry.amount, input.kind],
                 db,
               )
             ).length
@@ -920,6 +933,7 @@ function dispatchApi(
         )
           throw new AppError("Choose a spending category for this product.");
         await transaction(async (db) => {
+          await lockReceiptAllocations(db);
           const [receipt] = await query(
             "SELECT id FROM receipts WHERE id=$1 FOR UPDATE",
             [id],
@@ -949,13 +963,7 @@ function dispatchApi(
           await db.query("UPDATE receipts SET updated_at=now() WHERE id=$1", [
             id,
           ]);
-          const links = await query(
-            "SELECT transaction_id FROM receipt_payments WHERE receipt_id=$1 ORDER BY transaction_id",
-            [id],
-            db,
-          );
-          for (const link of links)
-            await applyAllocations(link.transaction_id, db);
+          await refreshReceiptAllocations([id], db);
           await db.query(
             "INSERT INTO corrections(entity,entity_id,change) VALUES('receipt',$1,$2)",
             [id, JSON.stringify(input)],
@@ -1002,6 +1010,7 @@ function dispatchApi(
           );
         await transaction(async (db) => {
           await requireImportDate(input.purchased_at, db);
+          await lockReceiptAllocations(db);
           const [receipt] = await query(
             "SELECT * FROM receipts WHERE id=$1 FOR UPDATE",
             [id],
@@ -1043,8 +1052,7 @@ function dispatchApi(
                 "INSERT INTO product_mappings(retailer,product,category_id) VALUES($1,$2,$3) ON CONFLICT(retailer,product) DO UPDATE SET category_id=excluded.category_id",
                 [input.retailer, normalize(item.description), item.category_id],
               );
-          for (const link of links)
-            await applyAllocations(link.transaction_id, db);
+          await refreshReceiptAllocations([id], db);
           if (!links.length) await autoMatchReceipt(id, db);
           await db.query(
             "INSERT INTO corrections(entity,entity_id,change) VALUES('receipt',$1,$2)",
@@ -1056,6 +1064,7 @@ function dispatchApi(
       if (action === "link" && method === "POST") {
         const input = apiInputs.receiptLink.parse(await request.json());
         await transaction(async (db) => {
+          await lockReceiptAllocations(db);
           const [receipt] = await query(
             "SELECT currency FROM receipts WHERE id=$1",
             [id],
@@ -1257,6 +1266,7 @@ function dispatchApi(
     if (route === "rules/similar" && method === "DELETE") {
       const input = apiInputs.similarRuleDelete.parse(await request.json());
       await transaction(async (db) => {
+        await lockReceiptAllocations(db);
         if (!(await deleteSimilarCategoryRule(input, db)))
           throw new AppError("Remembered category not found.", 404);
         await reclassify(db);

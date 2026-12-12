@@ -935,6 +935,12 @@ export function TransactionDetailView({
             </div>
           )}
           <form onSubmit={save} className="padded-form">
+            {data.payment_direction_conflict && (
+              <div className="notice warning">
+                Check that the payment type and linked receipts match the
+                direction and currency of this payment.
+              </div>
+            )}
             <SectionTitle
               title="Classification"
               description="Your corrections take priority over automatic categories."
@@ -1952,6 +1958,7 @@ export function ReceiptDetailView({
   const fmt = (value: number) => formatMoney(value, data.currency),
     paid = data.links.reduce((sum, link) => sum + link.amount, 0),
     remaining = Math.abs(data.total || 0) - paid;
+  const isRefund = (data.total || 0) < 0;
   const perform = async (path: string, body?: unknown, method?: string) => {
     setBusy(true);
     setSaveError(null);
@@ -2491,21 +2498,25 @@ export function ReceiptDetailView({
                     <Link2 size={16} />
                     Link payment
                   </button>
-                  <div className="or-divider">or, if paid in cash</div>
+                  <div className="or-divider">
+                    {isRefund
+                      ? "or, if refunded in cash"
+                      : "or, if paid in cash"}
+                  </div>
                   <button
                     className="button secondary wide"
                     disabled={busy}
                     onClick={() => {
                       if (
                         confirm(
-                          `Record the remaining ${fmt(remaining)} as a cash purchase?`,
+                          `Record the remaining ${fmt(remaining)} as a cash ${isRefund ? "refund" : "purchase"}?`,
                         )
                       )
                         void perform(`receipts/${id}/cash`, {});
                     }}
                   >
                     <WalletCards size={16} />
-                    Record cash payment
+                    {isRefund ? "Record cash refund" : "Record cash payment"}
                   </button>
                 </>
               ) : remaining <= 0 && data.links.length ? (

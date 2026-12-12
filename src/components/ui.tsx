@@ -235,6 +235,7 @@ export type Entry = {
   manual: boolean;
   note: string;
   receipt_count?: number;
+  payment_direction_conflict?: boolean;
   receipt_not_required: boolean;
   forecast_excluded: boolean;
   allocations: Array<{
